@@ -14,7 +14,7 @@
 //! (normal: the caller then falls back to `.well-known`); only a
 //! DNS-level failure resolves to an error.
 
-use core::str;
+use core::{error::Error, fmt, str};
 
 use alloc::{
     string::{String, ToString},
@@ -23,7 +23,6 @@ use alloc::{
 
 use io_free::io::Io;
 use log::trace;
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -32,11 +31,35 @@ use crate::{
 };
 
 /// Errors emitted by [`discovery_dav_txt_lookup`].
-#[derive(Debug, Error)]
-pub enum DiscoveryWebdavTxtError {
+///
+/// [`Self::Dns`] is transparent: it shows its inner error's message and
+/// hands on its inner error's source.
+#[derive(Debug)]
+pub enum DiscoveryDavTxtLookupError {
     /// The underlying DNS TXT exchange failed.
-    #[error(transparent)]
-    Dns(#[from] DiscoveryDnsTxtError),
+    Dns(DiscoveryDnsTxtError),
+}
+
+impl fmt::Display for DiscoveryDavTxtLookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dns(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for DiscoveryDavTxtLookupError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Dns(err) => err.source(),
+        }
+    }
+}
+
+impl From<DiscoveryDnsTxtError> for DiscoveryDavTxtLookupError {
+    fn from(err: DiscoveryDnsTxtError) -> Self {
+        Self::Dns(err)
+    }
 }
 
 /// Queries `qname` (a full SRV name such as
@@ -48,7 +71,7 @@ pub async fn discovery_dav_txt_lookup<V: DiscoveryDnsIo>(
     io: Io<V>,
     resolver: &Url,
     qname: &str,
-) -> Result<Option<String>, DiscoveryWebdavTxtError> {
+) -> Result<Option<String>, DiscoveryDavTxtLookupError> {
     let mut dns = DiscoveryDns::new(resolver);
     let path = dav_txt_lookup(io, &mut dns, qname).await;
     dns.close(io).await;
@@ -60,7 +83,7 @@ pub(crate) async fn dav_txt_lookup<V: DiscoveryDnsIo>(
     io: Io<V>,
     dns: &mut DiscoveryDns<'_>,
     qname: &str,
-) -> Result<Option<String>, DiscoveryWebdavTxtError> {
+) -> Result<Option<String>, DiscoveryDavTxtLookupError> {
     let records = txt_lookup(io, dns, qname).await?;
     Ok(txt_path(records))
 }

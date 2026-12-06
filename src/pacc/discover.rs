@@ -20,7 +20,7 @@
 //!
 //! [draft-ietf-mailmaint-pacc-02]: https://datatracker.ietf.org/doc/html/draft-ietf-mailmaint-pacc-02
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     format, str,
@@ -34,7 +34,6 @@ use io_http::rfc3986::redact::HttpUrlLog;
 use log::trace;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use thiserror::Error;
 use url::{Host, ParseError, Url};
 
 use crate::{
@@ -47,28 +46,62 @@ use crate::{
 };
 
 /// Errors that can occur during a single PACC discovery.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryPaccError {
     /// The constructed well-known URL is not a valid URL.
-    #[error("PACC URL for domain `{1}` is not valid")]
-    InvalidUrl(#[source] ParseError, String),
+    InvalidUrl(ParseError, String),
     /// No `_ua-auto-config` TXT record whose digest matched the
     /// fetched configuration body was found.
-    #[error("no `_ua-auto-config` TXT record matched the configuration body")]
     NoValidTxtRecord,
     /// The body passed digest verification but could not be parsed as
     /// a valid PACC JSON document.
-    #[error("PACC body matched the published digest but is not valid JSON")]
-    Json(#[source] serde_json::Error),
-
+    Json(serde_json::Error),
     /// An error occurred during the HTTPS fetch of the well-known
     /// configuration document.
-    #[error(transparent)]
-    Http(#[from] DiscoveryHttpGetError),
+    Http(DiscoveryHttpGetError),
     /// An error occurred during the DNS TXT lookup for the digest
     /// record.
-    #[error(transparent)]
-    Dns(#[from] DiscoveryDnsTxtError),
+    Dns(DiscoveryDnsTxtError),
+}
+
+impl fmt::Display for DiscoveryPaccError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl(_, domain) => write!(f, "PACC URL for domain `{domain}` is not valid"),
+            Self::NoValidTxtRecord => {
+                f.write_str("no `_ua-auto-config` TXT record matched the configuration body")
+            }
+            Self::Json(_) => {
+                f.write_str("PACC body matched the published digest but is not valid JSON")
+            }
+            Self::Http(err) => fmt::Display::fmt(err, f),
+            Self::Dns(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for DiscoveryPaccError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidUrl(err, _) => Some(err),
+            Self::NoValidTxtRecord => None,
+            Self::Json(err) => Some(err),
+            Self::Http(err) => err.source(),
+            Self::Dns(err) => err.source(),
+        }
+    }
+}
+
+impl From<DiscoveryHttpGetError> for DiscoveryPaccError {
+    fn from(err: DiscoveryHttpGetError) -> Self {
+        Self::Http(err)
+    }
+}
+
+impl From<DiscoveryDnsTxtError> for DiscoveryPaccError {
+    fn from(err: DiscoveryDnsTxtError) -> Self {
+        Self::Dns(err)
+    }
 }
 
 /// The PACC document [`discovery_pacc_resolve`] verified.

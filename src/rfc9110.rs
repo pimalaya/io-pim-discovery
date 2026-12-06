@@ -12,6 +12,8 @@
 //!
 //! [`discovery_http_walk`]: crate::shared::walk::discovery_http_walk
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use io_free::io::Io;
@@ -21,17 +23,37 @@ use io_http::{
     rfc9110::{request::HttpRequest, response::HttpResponse},
 };
 use log::trace;
-use thiserror::Error;
 use url::Url;
 
 use crate::{coroutine::DiscoveryHttpIo, shared::walk::discovery_http_walk};
 
 /// Errors emitted by [`discovery_auth_probe`].
-#[derive(Debug, Error)]
-pub enum DiscoveryProbeAuthError {
-    /// The HTTP exchange failed.
-    #[error("Authentication scheme probe failed: {0}")]
-    Http(#[from] HttpSendError),
+#[derive(Debug)]
+pub enum DiscoveryAuthProbeError {
+    /// The underlying HTTP exchange failed.
+    Http(HttpSendError),
+}
+
+impl fmt::Display for DiscoveryAuthProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(_) => f.write_str("Authentication scheme probe failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryAuthProbeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Http(err) => Some(err),
+        }
+    }
+}
+
+impl From<HttpSendError> for DiscoveryAuthProbeError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Http(err)
+    }
 }
 
 /// Probes `target`, any HTTP URL: the schemes its terminal response
@@ -40,7 +62,7 @@ pub enum DiscoveryProbeAuthError {
 pub async fn discovery_auth_probe<V: DiscoveryHttpIo>(
     io: Io<V>,
     target: &Url,
-) -> Result<Vec<String>, DiscoveryProbeAuthError> {
+) -> Result<Vec<String>, DiscoveryAuthProbeError> {
     let request = HttpRequest::get(target.clone());
 
     let Some(output) = discovery_http_walk(io, request).await? else {

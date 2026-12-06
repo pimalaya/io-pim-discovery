@@ -25,14 +25,13 @@
 //!
 //! [`discovery_dav_context_check`]: crate::rfc6764::context::discovery_dav_context_check
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{format, string::String};
 
 use io_free::io::Io;
 use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
-use thiserror::Error;
 use url::{Host, Url};
 
 use crate::{
@@ -40,10 +39,10 @@ use crate::{
     rfc6186::service::DiscoverySrvService,
     rfc6764::{
         context::{DiscoveryDavContextError, discovery_dav_context_check},
-        discover::{DiscoveryWebdavSrvError, dav_srv_lookup},
+        discover::{DiscoveryDavSrvLookupError, dav_srv_lookup},
         service::DiscoveryDavService,
-        txt::{DiscoveryWebdavTxtError, dav_txt_lookup},
-        well_known::{DiscoveryWellKnownError, discovery_dav_well_known_probe},
+        txt::{DiscoveryDavTxtLookupError, dav_txt_lookup},
+        well_known::{DiscoveryDavWellKnownProbeError, discovery_dav_well_known_probe},
     },
     shared::dns::DiscoveryDns,
 };
@@ -51,41 +50,93 @@ use crate::{
 /// Errors emitted by [`discovery_dav_resolve`].
 ///
 /// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
-/// URLs through io-http's [`HttpUrlLog`].
-#[derive(Error)]
+/// URLs through io-http's [`HttpUrlLog`]. The variants wrapping a step's
+/// error are transparent: they show its message and hand on its source.
 pub enum DiscoveryDavResolveError {
     /// One of the four RFC 6764 §3 SRV lookups failed.
-    #[error(transparent)]
-    Srv(#[from] DiscoveryWebdavSrvError),
+    SrvLookup(DiscoveryDavSrvLookupError),
     /// The RFC 6764 §4 TXT `path` lookup failed.
-    #[error(transparent)]
-    Txt(#[from] DiscoveryWebdavTxtError),
+    TxtLookup(DiscoveryDavTxtLookupError),
     /// The RFC 6764 §5 `.well-known` probe failed.
-    #[error(transparent)]
-    DiscoveryWellKnown(#[from] DiscoveryWellKnownError),
+    WellKnownProbe(DiscoveryDavWellKnownProbeError),
     /// Checking a candidate context root failed.
-    #[error(transparent)]
-    Context(#[from] DiscoveryDavContextError),
+    Context(DiscoveryDavContextError),
     /// The scheme + host + port assembled from SRV records did not
     /// form a valid URL, or the host is not a host name.
-    #[error("RFC 6764 resolve built an invalid origin URL `{}`: {}", HttpUrlLog(.0), .1)]
-    InvalidOrigin(String, #[source] url::ParseError),
+    InvalidOrigin(String, url::ParseError),
     /// Joining the TXT `path` value onto the origin URL failed.
-    #[error("RFC 6764 resolve could not apply TXT path `{0}`: {1}")]
-    InvalidPath(String, #[source] url::ParseError),
+    InvalidPath(String, url::ParseError),
     /// No candidate context root led to a DAV server.
-    #[error("RFC 6764 resolve found no DAV server on `{}`", HttpUrlLog(.0.as_str()))]
     NotFound(Url),
+}
+
+impl fmt::Display for DiscoveryDavResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SrvLookup(err) => fmt::Display::fmt(err, f),
+            Self::TxtLookup(err) => fmt::Display::fmt(err, f),
+            Self::WellKnownProbe(err) => fmt::Display::fmt(err, f),
+            Self::Context(err) => fmt::Display::fmt(err, f),
+            Self::InvalidOrigin(raw, _) => write!(
+                f,
+                "RFC 6764 resolve built an invalid origin URL `{}`",
+                HttpUrlLog(raw)
+            ),
+            Self::InvalidPath(path, _) => {
+                write!(f, "RFC 6764 resolve could not apply TXT path `{path}`")
+            }
+            Self::NotFound(url) => write!(
+                f,
+                "RFC 6764 resolve found no DAV server on `{}`",
+                HttpUrlLog(url.as_str())
+            ),
+        }
+    }
+}
+
+impl Error for DiscoveryDavResolveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::SrvLookup(err) => err.source(),
+            Self::TxtLookup(err) => err.source(),
+            Self::WellKnownProbe(err) => err.source(),
+            Self::Context(err) => err.source(),
+            Self::InvalidOrigin(_, err) | Self::InvalidPath(_, err) => Some(err),
+            Self::NotFound(_) => None,
+        }
+    }
+}
+
+impl From<DiscoveryDavSrvLookupError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavSrvLookupError) -> Self {
+        Self::SrvLookup(err)
+    }
+}
+
+impl From<DiscoveryDavTxtLookupError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavTxtLookupError) -> Self {
+        Self::TxtLookup(err)
+    }
+}
+
+impl From<DiscoveryDavWellKnownProbeError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavWellKnownProbeError) -> Self {
+        Self::WellKnownProbe(err)
+    }
+}
+
+impl From<DiscoveryDavContextError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavContextError) -> Self {
+        Self::Context(err)
+    }
 }
 
 impl fmt::Debug for DiscoveryDavResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Srv(err) => f.debug_tuple("Srv").field(err).finish(),
-            Self::Txt(err) => f.debug_tuple("Txt").field(err).finish(),
-            Self::DiscoveryWellKnown(err) => {
-                f.debug_tuple("DiscoveryWellKnown").field(err).finish()
-            }
+            Self::SrvLookup(err) => f.debug_tuple("SrvLookup").field(err).finish(),
+            Self::TxtLookup(err) => f.debug_tuple("TxtLookup").field(err).finish(),
+            Self::WellKnownProbe(err) => f.debug_tuple("WellKnownProbe").field(err).finish(),
             Self::Context(err) => f.debug_tuple("Context").field(err).finish(),
             Self::InvalidOrigin(raw, err) => f
                 .debug_tuple("InvalidOrigin")

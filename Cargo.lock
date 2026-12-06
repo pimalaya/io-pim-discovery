@@ -535,12 +535,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#c7f65be2c96c041ee1c21abc1d7754c21e031704"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#45a7cce00721c6bb0670a8a009aa20c6e9727c3c"
 
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#c49631267326f8687f7af562a386542aa89f53d8"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#8e838502cfb11f3682e4382dff0bb7bf18f52e44"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -548,7 +548,6 @@ dependencies = [
  "log",
  "pimalaya-stream",
  "secrecy",
- "thiserror",
  "url",
 ]
 
@@ -575,20 +574,18 @@ dependencies = [
  "sha2",
  "simd-cpu",
  "subtle",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-proxy"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#e4980213c63be4d7bfd06d80fb7925d9238e7ef3"
+source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#c30ace1f904314ff47946179b6b1f188d5d35924"
 dependencies = [
  "base64-codec",
  "io-free",
  "log",
  "secrecy",
- "thiserror",
 ]
 
 [[package]]
@@ -876,7 +873,7 @@ dependencies = [
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#557d35f4646fa062b73fdf5afa4fa429a0b191ac"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#f204308a3926049ab7270cb907726f9ce1cee745"
 dependencies = [
  "anyhow",
  "io-free",

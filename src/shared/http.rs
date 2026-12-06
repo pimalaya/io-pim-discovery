@@ -11,7 +11,7 @@
 //! parses the bytes as XML, PACC parses them as JSON and also keeps
 //! the raw bytes for digest verification.
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
@@ -22,7 +22,6 @@ use io_http::{
     rfc9110::request::HttpRequest,
 };
 use log::{debug, trace};
-use thiserror::Error;
 use url::Url;
 
 use crate::coroutine::{DiscoveryHttpIo, DiscoveryRedirectStep, discovery_redirect_step};
@@ -31,15 +30,12 @@ use crate::coroutine::{DiscoveryHttpIo, DiscoveryRedirectStep, discovery_redirec
 ///
 /// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show a
 /// redirect target through io-http's [`HttpUrlLog`].
-#[derive(Error)]
 pub enum DiscoveryHttpGetError {
     /// The server returned an unexpected non-2xx status.
-    #[error("HTTP GET returned unexpected status {0}")]
     Status(u16),
     /// The server redirected and the redirect was not followed: the
     /// host decided to stop (the default), the redirect left HTTP or
     /// TLS, or came past the bound.
-    #[error("HTTP GET reached unexpected redirection {code} to {}", HttpUrlLog(.url.as_str()))]
     Redirect {
         /// Location the server redirected to.
         url: Url,
@@ -47,8 +43,36 @@ pub enum DiscoveryHttpGetError {
         code: u16,
     },
     /// The HTTP exchange failed.
-    #[error("HTTP GET failed: {0}")]
-    Http(#[from] HttpSendError),
+    Http(HttpSendError),
+}
+
+impl fmt::Display for DiscoveryHttpGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "HTTP GET returned unexpected status {status}"),
+            Self::Redirect { url, code } => write!(
+                f,
+                "HTTP GET reached unexpected redirection {code} to {}",
+                HttpUrlLog(url.as_str())
+            ),
+            Self::Http(_) => f.write_str("HTTP GET failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryHttpGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Http(err) => Some(err),
+            Self::Status(_) | Self::Redirect { .. } => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for DiscoveryHttpGetError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Http(err)
+    }
 }
 
 /// The document [`discovery_http_get`] fetched.

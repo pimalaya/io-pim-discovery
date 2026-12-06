@@ -9,15 +9,16 @@
 //! [`DiscoverySrvReport`].
 //!
 //! A per-service DNS failure terminates the whole lookup with
-//! [`DiscoverySrvError`]; empty SRV answers do not, the matching slot
+//! [`DiscoveryMailSrvLookupError`]; empty SRV answers do not, the matching slot
 //! is simply left as `None` in the report.
 //!
 //! [`discovery_dns_srv_lookup`]: crate::rfc6186::srv::discovery_dns_srv_lookup
 
+use core::{error::Error, fmt};
+
 use alloc::{format, string::ToString};
 
 use io_free::io::Io;
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -30,20 +31,39 @@ use crate::{
 };
 
 /// Errors emitted by [`discovery_mail_srv_lookup`].
-#[derive(Debug, Error)]
-pub enum DiscoverySrvError {
+#[derive(Debug)]
+pub enum DiscoveryMailSrvLookupError {
     /// The `_imap._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_imap._tcp` failed: {0}")]
-    Imap(#[source] DiscoveryDnsSrvError),
+    Imap(DiscoveryDnsSrvError),
     /// The `_imaps._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_imaps._tcp` failed: {0}")]
-    Imaps(#[source] DiscoveryDnsSrvError),
+    Imaps(DiscoveryDnsSrvError),
     /// The `_submission._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_submission._tcp` failed: {0}")]
-    Submission(#[source] DiscoveryDnsSrvError),
+    Submission(DiscoveryDnsSrvError),
     /// The `_submissions._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_submissions._tcp` failed: {0}")]
-    Submissions(#[source] DiscoveryDnsSrvError),
+    Submissions(DiscoveryDnsSrvError),
+}
+
+impl fmt::Display for DiscoveryMailSrvLookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let service = match self {
+            Self::Imap(_) => "_imap._tcp",
+            Self::Imaps(_) => "_imaps._tcp",
+            Self::Submission(_) => "_submission._tcp",
+            Self::Submissions(_) => "_submissions._tcp",
+        };
+
+        write!(f, "DNS SRV lookup for `{service}` failed")
+    }
+}
+
+impl Error for DiscoveryMailSrvLookupError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Imap(err) | Self::Imaps(err) | Self::Submission(err) | Self::Submissions(err) => {
+                Some(err)
+            }
+        }
+    }
 }
 
 /// Runs the four RFC 6186 / RFC 8314 SRV lookups on `domain` against
@@ -53,7 +73,7 @@ pub async fn discovery_mail_srv_lookup<V: DiscoveryDnsIo>(
     io: Io<V>,
     resolver: &Url,
     domain: &str,
-) -> Result<DiscoverySrvReport, DiscoverySrvError> {
+) -> Result<DiscoverySrvReport, DiscoveryMailSrvLookupError> {
     let domain = domain.trim_matches('.');
     let mut dns = DiscoveryDns::new(resolver);
     let report = mail_srv_lookup(io, &mut dns, domain).await;
@@ -65,18 +85,18 @@ async fn mail_srv_lookup<V: DiscoveryDnsIo>(
     io: Io<V>,
     dns: &mut DiscoveryDns<'_>,
     domain: &str,
-) -> Result<DiscoverySrvReport, DiscoverySrvError> {
+) -> Result<DiscoverySrvReport, DiscoveryMailSrvLookupError> {
     let imap = srv_lookup(io, dns, &format!("_imap._tcp.{domain}")).await;
-    let imap = imap.map_err(DiscoverySrvError::Imap)?;
+    let imap = imap.map_err(DiscoveryMailSrvLookupError::Imap)?;
 
     let imaps = srv_lookup(io, dns, &format!("_imaps._tcp.{domain}")).await;
-    let imaps = imaps.map_err(DiscoverySrvError::Imaps)?;
+    let imaps = imaps.map_err(DiscoveryMailSrvLookupError::Imaps)?;
 
     let submission = srv_lookup(io, dns, &format!("_submission._tcp.{domain}")).await;
-    let submission = submission.map_err(DiscoverySrvError::Submission)?;
+    let submission = submission.map_err(DiscoveryMailSrvLookupError::Submission)?;
 
     let submissions = srv_lookup(io, dns, &format!("_submissions._tcp.{domain}")).await;
-    let submissions = submissions.map_err(DiscoverySrvError::Submissions)?;
+    let submissions = submissions.map_err(DiscoveryMailSrvLookupError::Submissions)?;
 
     Ok(DiscoverySrvReport {
         imap: imap.into_iter().next().map(into_service),

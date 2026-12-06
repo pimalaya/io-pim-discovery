@@ -7,6 +7,8 @@
 //! descending weight). Records whose target is the root name (RFC 2782
 //! §3, "service not available") are dropped.
 
+use core::{error::Error, fmt};
+
 use alloc::{
     boxed::Box,
     string::{String, ToString},
@@ -26,7 +28,6 @@ use domain::{
     utils::dst::UnsizedCopy,
 };
 use io_free::{io::Io, net::NetError};
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -41,23 +42,44 @@ use crate::{
 pub type SrvRecord = Record<RevNameBuf, Box<Srv>>;
 
 /// Errors that can occur during a single DNS SRV exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryDnsSrvError {
     /// The fully-qualified query name is not a valid DNS name.
-    #[error("DNS SRV qname `{1}` is not a valid name")]
-    InvalidQname(#[source] NameParseError, String),
+    InvalidQname(NameParseError, String),
     /// The serialised DNS query exceeded the fixed query buffer.
-    #[error("DNS SRV query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer")]
-    QueryTooLarge(#[source] MessageBuildError),
+    QueryTooLarge(MessageBuildError),
     /// The DNS response message could not be parsed.
-    #[error("DNS SRV response could not be parsed")]
     InvalidResponse(String),
     /// The DNS stream closed before a complete response was received.
-    #[error("DNS SRV stream reached EOF before a full response")]
     Eof,
     /// The underlying DNS exchange failed.
-    #[error("DNS SRV exchange failed")]
-    Exchange(#[source] DiscoveryDnsExchangeError),
+    Exchange(DiscoveryDnsExchangeError),
+}
+
+impl fmt::Display for DiscoveryDnsSrvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidQname(_, name) => write!(f, "DNS SRV qname `{name}` is not a valid name"),
+            Self::QueryTooLarge(_) => write!(
+                f,
+                "DNS SRV query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer"
+            ),
+            Self::InvalidResponse(_) => f.write_str("DNS SRV response could not be parsed"),
+            Self::Eof => f.write_str("DNS SRV stream reached EOF before a full response"),
+            Self::Exchange(_) => f.write_str("DNS SRV exchange failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryDnsSrvError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidQname(err, _) => Some(err),
+            Self::QueryTooLarge(err) => Some(err),
+            Self::Exchange(err) => Some(err),
+            Self::InvalidResponse(_) | Self::Eof => None,
+        }
+    }
 }
 
 /// Exchanges one DNS SRV question about the fully-formed `qname` (e.g.

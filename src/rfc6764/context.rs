@@ -13,6 +13,8 @@
 //!
 //! [`discovery_http_walk`]: crate::shared::walk::discovery_http_walk
 
+use core::{error::Error, fmt};
+
 use alloc::{string::ToString, vec};
 
 use io_free::io::Io;
@@ -22,7 +24,6 @@ use io_http::{
     rfc9110::{request::HttpRequest, response::HttpResponse},
 };
 use log::trace;
-use thiserror::Error;
 use url::Url;
 
 use crate::{coroutine::DiscoveryHttpIo, shared::walk::discovery_http_walk};
@@ -31,11 +32,32 @@ use crate::{coroutine::DiscoveryHttpIo, shared::walk::discovery_http_walk};
 const PROPFIND: &str = r#"<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><current-user-principal/></prop></propfind>"#;
 
 /// Errors emitted by [`discovery_dav_context_check`].
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryDavContextError {
     /// The underlying HTTP exchange failed.
-    #[error("DAV context check failed: {0}")]
-    Http(#[from] HttpSendError),
+    Http(HttpSendError),
+}
+
+impl fmt::Display for DiscoveryDavContextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(_) => f.write_str("DAV context check failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryDavContextError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Http(err) => Some(err),
+        }
+    }
+}
+
+impl From<HttpSendError> for DiscoveryDavContextError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Http(err)
+    }
 }
 
 /// Checks `url`, a candidate context root: the terminal URL of its

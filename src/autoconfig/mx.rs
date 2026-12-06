@@ -6,6 +6,8 @@
 //! MX answer records sorted by ascending preference (best first, per
 //! RFC 5321 §5.1).
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -21,7 +23,6 @@ use domain::new::{
     rdata::{Mx, RecordData},
 };
 use io_free::{io::Io, net::NetError};
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -36,23 +37,44 @@ use crate::{
 pub type MxRecord = Record<RevNameBuf, Mx<NameBuf>>;
 
 /// Errors that can occur during a single DNS MX exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryDnsMxError {
     /// The queried domain is not a valid DNS name.
-    #[error("DNS MX domain `{1}` is not a valid name")]
-    InvalidDomain(#[source] NameParseError, String),
+    InvalidDomain(NameParseError, String),
     /// The built query did not fit in the fixed query buffer.
-    #[error("DNS MX query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer")]
-    QueryTooLarge(#[source] MessageBuildError),
+    QueryTooLarge(MessageBuildError),
     /// The MX response could not be parsed.
-    #[error("DNS MX response could not be parsed")]
     InvalidResponse(String),
     /// The stream reached EOF before a full response arrived.
-    #[error("DNS MX stream reached EOF before a full response")]
     Eof,
     /// The underlying DNS message exchange failed.
-    #[error("DNS MX exchange failed")]
-    Exchange(#[source] DiscoveryDnsExchangeError),
+    Exchange(DiscoveryDnsExchangeError),
+}
+
+impl fmt::Display for DiscoveryDnsMxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDomain(_, name) => write!(f, "DNS MX domain `{name}` is not a valid name"),
+            Self::QueryTooLarge(_) => write!(
+                f,
+                "DNS MX query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer"
+            ),
+            Self::InvalidResponse(_) => f.write_str("DNS MX response could not be parsed"),
+            Self::Eof => f.write_str("DNS MX stream reached EOF before a full response"),
+            Self::Exchange(_) => f.write_str("DNS MX exchange failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryDnsMxError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidDomain(err, _) => Some(err),
+            Self::QueryTooLarge(err) => Some(err),
+            Self::Exchange(err) => Some(err),
+            Self::InvalidResponse(_) | Self::Eof => None,
+        }
+    }
 }
 
 /// Exchanges one DNS MX question about `domain` with `resolver` (a

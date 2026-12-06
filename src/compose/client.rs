@@ -28,7 +28,8 @@
 //! abandoned, so a single unreachable endpoint cannot stall the whole
 //! discovery.
 
-use core::fmt;
+use core::{error::Error, fmt};
+
 use std::{
     sync::{Arc, mpsc},
     thread,
@@ -46,7 +47,6 @@ use alloc::{
 
 use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
-use thiserror::Error;
 use url::{Host, Url};
 
 #[cfg(feature = "autoconfig")]
@@ -83,20 +83,15 @@ use crate::{
 ///
 /// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
 /// resolver through io-http's [`HttpUrlLog`].
-#[derive(Error)]
 pub enum DiscoveryComposeError {
     /// The input is not a valid `local@domain` email address.
-    #[error("Email address `{0}` is missing the `@` separator")]
     InvalidEmail(String),
     /// The domain of the input is not a host name.
-    #[error("Domain `{0}` is not a valid host name")]
     InvalidDomain(String),
     /// Secure-only mode refuses a resolver reached over plain HTTP.
-    #[error("DNS resolver `{}` is plain HTTP, refused in secure-only mode", HttpUrlLog(.0.as_str()))]
     PlainResolver(Url),
     /// The resolver did not answer, or answered with a failure: every
     /// DNS-backed mechanism would come back empty.
-    #[error("DNS resolver `{}` cannot be used: {reason}", HttpUrlLog(.resolver.as_str()))]
     Resolver {
         /// The resolver asked.
         resolver: Url,
@@ -104,6 +99,29 @@ pub enum DiscoveryComposeError {
         reason: String,
     },
 }
+
+impl fmt::Display for DiscoveryComposeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEmail(email) => {
+                write!(f, "Email address `{email}` is missing the `@` separator")
+            }
+            Self::InvalidDomain(domain) => write!(f, "Domain `{domain}` is not a valid host name"),
+            Self::PlainResolver(url) => write!(
+                f,
+                "DNS resolver `{}` is plain HTTP, refused in secure-only mode",
+                HttpUrlLog(url.as_str())
+            ),
+            Self::Resolver { resolver, reason } => write!(
+                f,
+                "DNS resolver `{}` cannot be used: {reason}",
+                HttpUrlLog(resolver.as_str())
+            ),
+        }
+    }
+}
+
+impl Error for DiscoveryComposeError {}
 
 impl fmt::Debug for DiscoveryComposeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

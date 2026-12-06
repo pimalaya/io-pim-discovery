@@ -17,13 +17,12 @@
 //!
 //! [Autoconfiguration]: https://wiki.mozilla.org/Thunderbird:Autoconfiguration
 
-use core::str;
+use core::{error::Error, fmt, str};
 
 use alloc::vec::Vec;
 
 use io_free::io::Io;
 use log::trace;
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -32,14 +31,41 @@ use crate::{
 };
 
 /// Errors that can occur during a single mailconf discovery.
-#[derive(Debug, Error)]
+///
+/// [`Self::Dns`] is transparent: it shows its inner error's message and
+/// hands on its inner error's source.
+#[derive(Debug)]
 pub enum DiscoveryMailconfError {
     /// The underlying DNS TXT lookup failed.
-    #[error(transparent)]
-    Dns(#[from] DiscoveryDnsTxtError),
+    Dns(DiscoveryDnsTxtError),
     /// The domain published no `mailconf=` TXT redirect record.
-    #[error("no `mailconf=` TXT record found for the queried domain")]
     NoMailconfRecord,
+}
+
+impl fmt::Display for DiscoveryMailconfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dns(err) => fmt::Display::fmt(err, f),
+            Self::NoMailconfRecord => {
+                f.write_str("no `mailconf=` TXT record found for the queried domain")
+            }
+        }
+    }
+}
+
+impl Error for DiscoveryMailconfError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Dns(err) => err.source(),
+            Self::NoMailconfRecord => None,
+        }
+    }
+}
+
+impl From<DiscoveryDnsTxtError> for DiscoveryMailconfError {
+    fn from(err: DiscoveryDnsTxtError) -> Self {
+        Self::Dns(err)
+    }
 }
 
 /// Looks the TXT records of `domain` up against `resolver` (a

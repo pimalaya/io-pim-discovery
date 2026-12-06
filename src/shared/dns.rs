@@ -30,6 +30,8 @@
 //! the answer records owned by the name asked, or by a name the answer
 //! section's CNAME chain leads to from it, are read.
 
+use core::{error::Error, fmt};
+
 use alloc::{
     boxed::Box,
     string::{String, ToString},
@@ -61,7 +63,6 @@ use io_http::{
     rfc9110::request::HttpRequest,
 };
 use log::{debug, trace};
-use thiserror::Error;
 use url::{Host, Url};
 
 use crate::coroutine::DiscoveryDnsIo;
@@ -151,32 +152,53 @@ pub(crate) fn dns_query(name: &str, qtype: QType, id: u16) -> Result<Vec<u8>, Dn
 }
 
 /// Errors that can occur during a single DNS message exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryDnsExchangeError {
     /// The resolver URL is neither `tcp://host:port` nor an `http` or
     /// `https` URL: no request was asked.
-    #[error("DNS resolver URL is neither `tcp://host:port` nor an HTTP URL")]
     InvalidResolver,
     /// The connection to a `tcp://` resolver could not be opened, was
     /// lost, or the host failed or interrupted it; the end of the stream
     /// before a full answer is [`NetError::Eof`].
-    #[error("DNS exchange failed")]
-    Net(#[source] NetError),
+    Net(NetError),
     /// The DNS-over-HTTPS POST exchange failed at the HTTP layer.
-    #[error("DNS-over-HTTPS exchange failed")]
-    Http(#[source] HttpSendError),
+    Http(HttpSendError),
     /// The DNS-over-HTTPS resolver answered with a non-2xx status, a
     /// redirect included.
-    #[error("DNS-over-HTTPS resolver answered HTTP {0}")]
     HttpStatus(u16),
     /// The resolver answered with a failure response code.
-    #[error("DNS resolver answered {}", .0.name())]
     Rcode(DiscoveryDnsRcode),
     /// The response does not answer the question asked: another id, no
     /// QR bit, or another question section. A late answer to an earlier
     /// question reads so; the connection is closed.
-    #[error("DNS response does not answer the question asked")]
     Unmatched,
+}
+
+impl fmt::Display for DiscoveryDnsExchangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidResolver => {
+                f.write_str("DNS resolver URL is neither `tcp://host:port` nor an HTTP URL")
+            }
+            Self::Net(_) => f.write_str("DNS exchange failed"),
+            Self::Http(_) => f.write_str("DNS-over-HTTPS exchange failed"),
+            Self::HttpStatus(status) => {
+                write!(f, "DNS-over-HTTPS resolver answered HTTP {status}")
+            }
+            Self::Rcode(rcode) => write!(f, "DNS resolver answered {}", rcode.name()),
+            Self::Unmatched => f.write_str("DNS response does not answer the question asked"),
+        }
+    }
+}
+
+impl Error for DiscoveryDnsExchangeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            Self::Http(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 /// The DNS lookups of one coroutine, sharing one connection to a
@@ -496,23 +518,46 @@ pub(crate) fn dns_answer_owners(response: &[u8], qname: &str) -> Vec<String> {
 pub type TxtRecord = Record<RevNameBuf, Box<Txt>>;
 
 /// Errors that can occur during a single DNS TXT exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryDnsTxtError {
     /// The queried domain is not a valid DNS name.
-    #[error("DNS TXT domain `{1}` is not a valid name")]
-    InvalidDomain(#[source] NameParseError, String),
+    InvalidDomain(NameParseError, String),
     /// The built query did not fit in the fixed query buffer.
-    #[error("DNS TXT query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer")]
-    QueryTooLarge(#[source] MessageBuildError),
+    QueryTooLarge(MessageBuildError),
     /// The TXT response could not be parsed.
-    #[error("DNS TXT response could not be parsed")]
     InvalidResponse(String),
     /// The stream reached EOF before a full response arrived.
-    #[error("DNS TXT stream reached EOF before a full response")]
     Eof,
     /// The underlying DNS message exchange failed.
-    #[error("DNS TXT exchange failed")]
-    Exchange(#[source] DiscoveryDnsExchangeError),
+    Exchange(DiscoveryDnsExchangeError),
+}
+
+impl fmt::Display for DiscoveryDnsTxtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDomain(_, name) => {
+                write!(f, "DNS TXT domain `{name}` is not a valid name")
+            }
+            Self::QueryTooLarge(_) => write!(
+                f,
+                "DNS TXT query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer"
+            ),
+            Self::InvalidResponse(_) => f.write_str("DNS TXT response could not be parsed"),
+            Self::Eof => f.write_str("DNS TXT stream reached EOF before a full response"),
+            Self::Exchange(_) => f.write_str("DNS TXT exchange failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryDnsTxtError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidDomain(err, _) => Some(err),
+            Self::QueryTooLarge(err) => Some(err),
+            Self::Exchange(err) => Some(err),
+            Self::InvalidResponse(_) | Self::Eof => None,
+        }
+    }
 }
 
 /// Exchanges one DNS TXT question about `domain` with `resolver`, a
@@ -584,21 +629,47 @@ pub(crate) async fn txt_lookup<V: DiscoveryDnsIo>(
 }
 
 /// Errors that can occur while probing the resolver.
-#[derive(Debug, Error)]
+///
+/// [`Self::Exchange`] is transparent: it shows its inner error's message
+/// and hands on its inner error's source.
+#[derive(Debug)]
 pub enum DiscoveryDnsProbeError {
     /// The probed domain is not a valid DNS name.
-    #[error("DNS probe domain `{1}` is not a valid name")]
-    InvalidDomain(#[source] NameParseError, String),
+    InvalidDomain(NameParseError, String),
     /// The built query did not fit in the fixed query buffer.
-    #[error("DNS probe query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer")]
-    QueryTooLarge(#[source] MessageBuildError),
+    QueryTooLarge(MessageBuildError),
     /// No answer came back: the connection was refused, timed out or
     /// closed early.
-    #[error("DNS resolver did not answer")]
-    NoAnswer(#[source] NetError),
+    NoAnswer(NetError),
     /// The underlying DNS message exchange failed.
-    #[error(transparent)]
     Exchange(DiscoveryDnsExchangeError),
+}
+
+impl fmt::Display for DiscoveryDnsProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDomain(_, name) => {
+                write!(f, "DNS probe domain `{name}` is not a valid name")
+            }
+            Self::QueryTooLarge(_) => write!(
+                f,
+                "DNS probe query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer"
+            ),
+            Self::NoAnswer(_) => f.write_str("DNS resolver did not answer"),
+            Self::Exchange(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for DiscoveryDnsProbeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidDomain(err, _) => Some(err),
+            Self::QueryTooLarge(err) => Some(err),
+            Self::NoAnswer(err) => Some(err),
+            Self::Exchange(err) => err.source(),
+        }
+    }
 }
 
 /// The RFC 1035 §4.1.1 response code of a DNS answer.

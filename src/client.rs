@@ -40,10 +40,9 @@
 //! [`NetHost`]: pimalaya_stream::net::NetHost
 //! [`HttpLayer`]: io_http::layer::HttpLayer
 
-use core::future::Future;
+use core::{error::Error, fmt, future::Future};
 #[cfg(feature = "std")]
 use core::{
-    fmt,
     pin::{Pin, pin},
     time::Duration,
 };
@@ -66,7 +65,6 @@ use io_http::{
 };
 #[cfg(feature = "std")]
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
-use thiserror::Error;
 use url::Url;
 
 #[cfg(feature = "autoconfig")]
@@ -86,18 +84,18 @@ use crate::coroutine::{DiscoveryOutput, DiscoveryYield};
 use crate::pacc::discover::{DiscoveryPaccError, DiscoveryPaccOutput, discovery_pacc_resolve};
 #[cfg(feature = "rfc6186")]
 use crate::rfc6186::{
-    discover::{DiscoverySrvError, discovery_mail_srv_lookup},
+    discover::{DiscoveryMailSrvLookupError, discovery_mail_srv_lookup},
     service::DiscoverySrvReport,
     srv::{DiscoveryDnsSrvError, SrvRecord, discovery_dns_srv_lookup},
 };
 #[cfg(feature = "rfc6764")]
 use crate::rfc6764::{
     context::{DiscoveryDavContextError, discovery_dav_context_check},
-    discover::{DiscoveryWebdavSrvError, discovery_dav_srv_lookup},
+    discover::{DiscoveryDavSrvLookupError, discovery_dav_srv_lookup},
     resolve::{DiscoveryDavResolveError, DiscoveryDavResolveOutput, discovery_dav_resolve},
     service::{DiscoveryDavService, DiscoveryWebdavSrvReport},
-    txt::{DiscoveryWebdavTxtError, discovery_dav_txt_lookup},
-    well_known::{DiscoveryWellKnownError, discovery_dav_well_known_probe},
+    txt::{DiscoveryDavTxtLookupError, discovery_dav_txt_lookup},
+    well_known::{DiscoveryDavWellKnownProbeError, discovery_dav_well_known_probe},
 };
 #[cfg(feature = "rfc8414")]
 use crate::rfc8414::{
@@ -111,7 +109,7 @@ use crate::rfc8620::{
     },
 };
 #[cfg(feature = "rfc8620")]
-use crate::rfc9110::{DiscoveryProbeAuthError, discovery_auth_probe};
+use crate::rfc9110::{DiscoveryAuthProbeError, discovery_auth_probe};
 #[cfg(feature = "rfc9728")]
 use crate::rfc9728::{
     DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolveError,
@@ -167,7 +165,10 @@ const READ_BUFFER_LIMIT: usize = 16 * HTTP_DEFAULT_MAX_HEADERS_LEN;
 const NET: Io<Net> = Io::new();
 
 /// Errors returned by the client surfaces.
-#[derive(Debug, Error)]
+///
+/// Every variant is transparent: it shows its inner error's message and
+/// hands on its inner error's source.
+#[derive(Debug)]
 pub enum DiscoveryClientError {
     /// The resolver probe failed.
     #[cfg(any(
@@ -177,8 +178,7 @@ pub enum DiscoveryClientError {
         feature = "rfc6764",
         feature = "rfc8620"
     ))]
-    #[error(transparent)]
-    DnsProbe(#[from] DiscoveryDnsProbeError),
+    DnsProbe(DiscoveryDnsProbeError),
     /// A TXT lookup failed.
     #[cfg(any(
         feature = "autoconfig",
@@ -187,88 +187,340 @@ pub enum DiscoveryClientError {
         feature = "rfc6764",
         feature = "rfc8620"
     ))]
-    #[error(transparent)]
-    DnsTxt(#[from] DiscoveryDnsTxtError),
+    DnsTxt(DiscoveryDnsTxtError),
     /// An MX lookup failed.
     #[cfg(feature = "autoconfig")]
-    #[error(transparent)]
-    DnsMx(#[from] DiscoveryDnsMxError),
+    DnsMx(DiscoveryDnsMxError),
     /// A CNAME lookup failed.
     #[cfg(feature = "autoconfig")]
-    #[error(transparent)]
-    DnsCname(#[from] DiscoveryDnsCnameError),
+    DnsCname(DiscoveryDnsCnameError),
     /// The mailconf TXT lookup failed.
     #[cfg(feature = "autoconfig")]
-    #[error(transparent)]
-    Mailconf(#[from] DiscoveryMailconfError),
+    Mailconf(DiscoveryMailconfError),
     /// An autoconfig document fetch failed.
     #[cfg(feature = "autoconfig")]
-    #[error(transparent)]
-    Isp(#[from] DiscoveryIspError),
+    Isp(DiscoveryIspError),
     /// An autoconfig URL could not be built from the input.
     #[cfg(feature = "autoconfig")]
-    #[error(transparent)]
-    UrlParse(#[from] url::ParseError),
+    UrlParse(url::ParseError),
     /// The PACC discovery failed.
     #[cfg(feature = "pacc")]
-    #[error(transparent)]
-    Pacc(#[from] DiscoveryPaccError),
+    Pacc(DiscoveryPaccError),
     /// An SRV lookup failed.
     #[cfg(feature = "rfc6186")]
-    #[error(transparent)]
-    DnsSrv(#[from] DiscoveryDnsSrvError),
+    DnsSrv(DiscoveryDnsSrvError),
     /// One of the four RFC 6186 SRV lookups failed.
     #[cfg(feature = "rfc6186")]
-    #[error(transparent)]
-    Srv(#[from] DiscoverySrvError),
+    MailSrvLookup(DiscoveryMailSrvLookupError),
     /// One of the four RFC 6764 SRV lookups failed.
     #[cfg(feature = "rfc6764")]
-    #[error(transparent)]
-    WebdavSrv(#[from] DiscoveryWebdavSrvError),
+    DavSrvLookup(DiscoveryDavSrvLookupError),
     /// The RFC 6764 TXT `path` lookup failed.
     #[cfg(feature = "rfc6764")]
-    #[error(transparent)]
-    WebdavTxt(#[from] DiscoveryWebdavTxtError),
+    DavTxtLookup(DiscoveryDavTxtLookupError),
     /// The RFC 6764 `.well-known` probe failed.
     #[cfg(feature = "rfc6764")]
-    #[error(transparent)]
-    WellKnown(#[from] DiscoveryWellKnownError),
+    DavWellKnownProbe(DiscoveryDavWellKnownProbeError),
     /// The DAV context root check failed.
     #[cfg(feature = "rfc6764")]
-    #[error(transparent)]
-    DavContext(#[from] DiscoveryDavContextError),
+    DavContext(DiscoveryDavContextError),
     /// The RFC 6764 resolve failed.
     #[cfg(feature = "rfc6764")]
-    #[error(transparent)]
-    DavResolve(#[from] DiscoveryDavResolveError),
+    DavResolve(DiscoveryDavResolveError),
     /// The `.well-known/jmap` probe failed.
     #[cfg(feature = "rfc8620")]
-    #[error(transparent)]
-    JmapWellKnown(#[from] DiscoveryJmapWellKnownError),
+    JmapWellKnown(DiscoveryJmapWellKnownError),
     /// The RFC 8620 resolve failed.
     #[cfg(feature = "rfc8620")]
-    #[error(transparent)]
-    JmapResolve(#[from] DiscoveryJmapResolveError),
+    JmapResolve(DiscoveryJmapResolveError),
     /// The authentication scheme probe failed.
     #[cfg(feature = "rfc8620")]
-    #[error(transparent)]
-    ProbeAuth(#[from] DiscoveryProbeAuthError),
+    AuthProbe(DiscoveryAuthProbeError),
     /// The RFC 8414 metadata resolve failed.
     #[cfg(feature = "rfc8414")]
-    #[error(transparent)]
-    OauthServer(#[from] DiscoveryOauthServerResolveError),
+    OauthServer(DiscoveryOauthServerResolveError),
     /// The RFC 9728 metadata resolve failed.
     #[cfg(feature = "rfc9728")]
-    #[error(transparent)]
-    OauthResource(#[from] DiscoveryOauthResourceResolveError),
+    OauthResource(DiscoveryOauthResourceResolveError),
     /// The implementor's own transport failed.
     ///
     /// [`DiscoveryClientStd`] answers its network failures to the
     /// coroutine, so they come back in its error; this variant is for
     /// failures outside any coroutine, such as a JNI upcall or a
     /// runtime-specific socket error.
-    #[error(transparent)]
-    Transport(Box<dyn core::error::Error + Send + Sync>),
+    Transport(Box<dyn Error + Send + Sync>),
+}
+
+impl fmt::Display for DiscoveryClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(any(
+                feature = "autoconfig",
+                feature = "pacc",
+                feature = "rfc6186",
+                feature = "rfc6764",
+                feature = "rfc8620"
+            ))]
+            Self::DnsProbe(err) => fmt::Display::fmt(err, f),
+            #[cfg(any(
+                feature = "autoconfig",
+                feature = "pacc",
+                feature = "rfc6186",
+                feature = "rfc6764",
+                feature = "rfc8620"
+            ))]
+            Self::DnsTxt(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "autoconfig")]
+            Self::DnsMx(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "autoconfig")]
+            Self::DnsCname(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "autoconfig")]
+            Self::Mailconf(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "autoconfig")]
+            Self::Isp(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "autoconfig")]
+            Self::UrlParse(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "pacc")]
+            Self::Pacc(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc6186")]
+            Self::DnsSrv(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc6186")]
+            Self::MailSrvLookup(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc6764")]
+            Self::DavSrvLookup(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc6764")]
+            Self::DavTxtLookup(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc6764")]
+            Self::DavWellKnownProbe(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc6764")]
+            Self::DavContext(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc6764")]
+            Self::DavResolve(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc8620")]
+            Self::JmapWellKnown(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc8620")]
+            Self::JmapResolve(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc8620")]
+            Self::AuthProbe(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc8414")]
+            Self::OauthServer(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "rfc9728")]
+            Self::OauthResource(err) => fmt::Display::fmt(err, f),
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for DiscoveryClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            #[cfg(any(
+                feature = "autoconfig",
+                feature = "pacc",
+                feature = "rfc6186",
+                feature = "rfc6764",
+                feature = "rfc8620"
+            ))]
+            Self::DnsProbe(err) => err.source(),
+            #[cfg(any(
+                feature = "autoconfig",
+                feature = "pacc",
+                feature = "rfc6186",
+                feature = "rfc6764",
+                feature = "rfc8620"
+            ))]
+            Self::DnsTxt(err) => err.source(),
+            #[cfg(feature = "autoconfig")]
+            Self::DnsMx(err) => err.source(),
+            #[cfg(feature = "autoconfig")]
+            Self::DnsCname(err) => err.source(),
+            #[cfg(feature = "autoconfig")]
+            Self::Mailconf(err) => err.source(),
+            #[cfg(feature = "autoconfig")]
+            Self::Isp(err) => err.source(),
+            #[cfg(feature = "autoconfig")]
+            Self::UrlParse(err) => err.source(),
+            #[cfg(feature = "pacc")]
+            Self::Pacc(err) => err.source(),
+            #[cfg(feature = "rfc6186")]
+            Self::DnsSrv(err) => err.source(),
+            #[cfg(feature = "rfc6186")]
+            Self::MailSrvLookup(err) => err.source(),
+            #[cfg(feature = "rfc6764")]
+            Self::DavSrvLookup(err) => err.source(),
+            #[cfg(feature = "rfc6764")]
+            Self::DavTxtLookup(err) => err.source(),
+            #[cfg(feature = "rfc6764")]
+            Self::DavWellKnownProbe(err) => err.source(),
+            #[cfg(feature = "rfc6764")]
+            Self::DavContext(err) => err.source(),
+            #[cfg(feature = "rfc6764")]
+            Self::DavResolve(err) => err.source(),
+            #[cfg(feature = "rfc8620")]
+            Self::JmapWellKnown(err) => err.source(),
+            #[cfg(feature = "rfc8620")]
+            Self::JmapResolve(err) => err.source(),
+            #[cfg(feature = "rfc8620")]
+            Self::AuthProbe(err) => err.source(),
+            #[cfg(feature = "rfc8414")]
+            Self::OauthServer(err) => err.source(),
+            #[cfg(feature = "rfc9728")]
+            Self::OauthResource(err) => err.source(),
+            Self::Transport(err) => err.source(),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "autoconfig",
+    feature = "pacc",
+    feature = "rfc6186",
+    feature = "rfc6764",
+    feature = "rfc8620"
+))]
+impl From<DiscoveryDnsProbeError> for DiscoveryClientError {
+    fn from(err: DiscoveryDnsProbeError) -> Self {
+        Self::DnsProbe(err)
+    }
+}
+
+#[cfg(any(
+    feature = "autoconfig",
+    feature = "pacc",
+    feature = "rfc6186",
+    feature = "rfc6764",
+    feature = "rfc8620"
+))]
+impl From<DiscoveryDnsTxtError> for DiscoveryClientError {
+    fn from(err: DiscoveryDnsTxtError) -> Self {
+        Self::DnsTxt(err)
+    }
+}
+
+#[cfg(feature = "autoconfig")]
+impl From<DiscoveryDnsMxError> for DiscoveryClientError {
+    fn from(err: DiscoveryDnsMxError) -> Self {
+        Self::DnsMx(err)
+    }
+}
+
+#[cfg(feature = "autoconfig")]
+impl From<DiscoveryDnsCnameError> for DiscoveryClientError {
+    fn from(err: DiscoveryDnsCnameError) -> Self {
+        Self::DnsCname(err)
+    }
+}
+
+#[cfg(feature = "autoconfig")]
+impl From<DiscoveryMailconfError> for DiscoveryClientError {
+    fn from(err: DiscoveryMailconfError) -> Self {
+        Self::Mailconf(err)
+    }
+}
+
+#[cfg(feature = "autoconfig")]
+impl From<DiscoveryIspError> for DiscoveryClientError {
+    fn from(err: DiscoveryIspError) -> Self {
+        Self::Isp(err)
+    }
+}
+
+#[cfg(feature = "autoconfig")]
+impl From<url::ParseError> for DiscoveryClientError {
+    fn from(err: url::ParseError) -> Self {
+        Self::UrlParse(err)
+    }
+}
+
+#[cfg(feature = "pacc")]
+impl From<DiscoveryPaccError> for DiscoveryClientError {
+    fn from(err: DiscoveryPaccError) -> Self {
+        Self::Pacc(err)
+    }
+}
+
+#[cfg(feature = "rfc6186")]
+impl From<DiscoveryDnsSrvError> for DiscoveryClientError {
+    fn from(err: DiscoveryDnsSrvError) -> Self {
+        Self::DnsSrv(err)
+    }
+}
+
+#[cfg(feature = "rfc6186")]
+impl From<DiscoveryMailSrvLookupError> for DiscoveryClientError {
+    fn from(err: DiscoveryMailSrvLookupError) -> Self {
+        Self::MailSrvLookup(err)
+    }
+}
+
+#[cfg(feature = "rfc6764")]
+impl From<DiscoveryDavSrvLookupError> for DiscoveryClientError {
+    fn from(err: DiscoveryDavSrvLookupError) -> Self {
+        Self::DavSrvLookup(err)
+    }
+}
+
+#[cfg(feature = "rfc6764")]
+impl From<DiscoveryDavTxtLookupError> for DiscoveryClientError {
+    fn from(err: DiscoveryDavTxtLookupError) -> Self {
+        Self::DavTxtLookup(err)
+    }
+}
+
+#[cfg(feature = "rfc6764")]
+impl From<DiscoveryDavWellKnownProbeError> for DiscoveryClientError {
+    fn from(err: DiscoveryDavWellKnownProbeError) -> Self {
+        Self::DavWellKnownProbe(err)
+    }
+}
+
+#[cfg(feature = "rfc6764")]
+impl From<DiscoveryDavContextError> for DiscoveryClientError {
+    fn from(err: DiscoveryDavContextError) -> Self {
+        Self::DavContext(err)
+    }
+}
+
+#[cfg(feature = "rfc6764")]
+impl From<DiscoveryDavResolveError> for DiscoveryClientError {
+    fn from(err: DiscoveryDavResolveError) -> Self {
+        Self::DavResolve(err)
+    }
+}
+
+#[cfg(feature = "rfc8620")]
+impl From<DiscoveryJmapWellKnownError> for DiscoveryClientError {
+    fn from(err: DiscoveryJmapWellKnownError) -> Self {
+        Self::JmapWellKnown(err)
+    }
+}
+
+#[cfg(feature = "rfc8620")]
+impl From<DiscoveryJmapResolveError> for DiscoveryClientError {
+    fn from(err: DiscoveryJmapResolveError) -> Self {
+        Self::JmapResolve(err)
+    }
+}
+
+#[cfg(feature = "rfc8620")]
+impl From<DiscoveryAuthProbeError> for DiscoveryClientError {
+    fn from(err: DiscoveryAuthProbeError) -> Self {
+        Self::AuthProbe(err)
+    }
+}
+
+#[cfg(feature = "rfc8414")]
+impl From<DiscoveryOauthServerResolveError> for DiscoveryClientError {
+    fn from(err: DiscoveryOauthServerResolveError) -> Self {
+        Self::OauthServer(err)
+    }
+}
+
+#[cfg(feature = "rfc9728")]
+impl From<DiscoveryOauthResourceResolveError> for DiscoveryClientError {
+    fn from(err: DiscoveryOauthResourceResolveError) -> Self {
+        Self::OauthResource(err)
+    }
 }
 
 impl DiscoveryClientError {
@@ -354,6 +606,15 @@ macro_rules! discovery_client_methods {
         /// `https` to `http` nor to another scheme. Discovery sends no
         /// credential, so following carries none.
         ///
+        /// A host may resend a safe request: io-http's layer, which
+        /// [`DiscoveryClientStd`] runs, sends a GET or a PROPFIND once
+        /// more on a new connection when a reused one fails before any
+        /// byte of the response. It never sends a write again: the POST
+        /// of a DNS-over-HTTPS lookup lost that way is written once and
+        /// fails with the network error that lost it, which
+        /// [`DiscoveryClientError::http_send_error`] finds, where a
+        /// lookup on a kept DNS-over-TCP connection is asked once more.
+        ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
         /// [`run`]: Self::run
@@ -399,7 +660,7 @@ macro_rules! discovery_client_methods {
         /// client built on a thread-affine handle.
         ///
         /// What [`DiscoveryClient`] says of the profile, of the read
-        /// deadline and of redirects holds here.
+        /// deadline, of redirects and of resends holds here.
         ///
         /// [`run`]: Self::run
         pub trait DiscoveryClientAsync: Send {
@@ -1044,7 +1305,7 @@ mod tests {
                 DISCOVERY_DNS_READ_TIMEOUT, DiscoveryClient, DiscoveryClientError,
                 DiscoveryClientStd, DiscoveryClientStdOptions,
             },
-            rfc9110::DiscoveryProbeAuthError,
+            rfc9110::DiscoveryAuthProbeError,
             shared::dns::DiscoveryDnsProbeError,
         };
 
@@ -1055,9 +1316,8 @@ mod tests {
             }
         }
 
-        /// Replaces master's `unregistered_scheme_opens_no_stream`: the
-        /// stream pool is gone, and a secure-only client refuses a plain
-        /// `http` exchange at its transport, opening no connection.
+        /// A secure-only client refuses a plain `http` exchange at its
+        /// transport, opening no connection.
         #[test]
         fn a_secure_only_client_sends_no_plain_http_request() {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1076,7 +1336,7 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    DiscoveryClientError::ProbeAuth(DiscoveryProbeAuthError::Http(
+                    DiscoveryClientError::AuthProbe(DiscoveryAuthProbeError::Http(
                         HttpSendError::UrlUnsupportedScheme(_)
                     ))
                 ),
@@ -1106,10 +1366,8 @@ mod tests {
             port
         }
 
-        /// Replaces master's `the_tcp_stream_gives_up_on_a_silent_peer`:
-        /// the pool's `tcp` factory is gone, and the client's DNS read
-        /// timeout, not its read timeout, bounds a lookup against a
-        /// resolver gone silent.
+        /// The client's DNS read timeout, not its read timeout, bounds a
+        /// lookup against a resolver gone silent.
         #[test]
         fn a_silent_resolver_fails_at_the_read_deadline() {
             let port = silent();
@@ -1181,6 +1439,75 @@ mod tests {
             let client = DiscoveryClientStd::new(resolver, opts());
 
             assert!(!format!("{client:?}").contains("s3cr3t"));
+        }
+    }
+
+    /// The top message of each chain says its own level once: none
+    /// repeats the message of an error its `source` chain returns
+    /// (GUIDELINES crate-009).
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        use alloc::string::ToString;
+        use core::error::Error;
+
+        use crate::{
+            rfc6186::{discover::DiscoveryMailSrvLookupError, srv::DiscoveryDnsSrvError},
+            rfc6764::{
+                context::DiscoveryDavContextError, discover::DiscoveryDavSrvLookupError,
+                resolve::DiscoveryDavResolveError, well_known::DiscoveryDavWellKnownProbeError,
+            },
+            rfc8414::DiscoveryOauthServerResolveError,
+            rfc8620::{
+                resolve::DiscoveryJmapResolveError, well_known::DiscoveryJmapWellKnownError,
+            },
+            rfc9110::DiscoveryAuthProbeError,
+            rfc9728::DiscoveryOauthResourceResolveError,
+            shared::http::DiscoveryHttpGetError,
+        };
+
+        let lost = || HttpSendError::Net(NetError::Eof);
+        let parse = || Url::parse("http://[::1").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = alloc::vec![
+            Box::new(DiscoveryMailSrvLookupError::Imap(DiscoveryDnsSrvError::Eof)),
+            Box::new(DiscoveryDavSrvLookupError::Caldavs(
+                DiscoveryDnsSrvError::Eof
+            )),
+            Box::new(DiscoveryClientError::from(
+                DiscoveryMailSrvLookupError::Imaps(DiscoveryDnsSrvError::Eof,)
+            )),
+            Box::new(DiscoveryAuthProbeError::Http(lost())),
+            Box::new(DiscoveryDavWellKnownProbeError::Http(lost())),
+            Box::new(DiscoveryDavContextError::Http(lost())),
+            Box::new(DiscoveryJmapWellKnownError::Http(lost())),
+            Box::new(DiscoveryHttpGetError::Http(lost())),
+            Box::new(DiscoveryOauthServerResolveError::SendHttpFetch(lost())),
+            Box::new(DiscoveryOauthResourceResolveError::SendHttpFetch(lost())),
+            Box::new(DiscoveryDavResolveError::InvalidOrigin(
+                "http://[::1".into(),
+                parse()
+            )),
+            Box::new(DiscoveryDavResolveError::InvalidPath(
+                "/dav".into(),
+                parse()
+            )),
+            Box::new(DiscoveryJmapResolveError::InvalidOrigin(
+                "http://[::1".into(),
+                parse()
+            )),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
         }
     }
 }

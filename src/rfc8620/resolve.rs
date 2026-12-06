@@ -14,7 +14,7 @@
 //! challenged 401 means no JMAP service: the resolve fails with
 //! [`DiscoveryJmapResolveError::NotFound`].
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     format,
@@ -24,7 +24,6 @@ use alloc::{
 use io_free::io::Io;
 use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
-use thiserror::Error;
 use url::{Host, Url};
 
 use crate::{
@@ -38,27 +37,56 @@ use crate::{
 /// Errors emitted by [`discovery_jmap_resolve`].
 ///
 /// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
-/// URLs through io-http's [`HttpUrlLog`].
-#[derive(Error)]
+/// URLs through io-http's [`HttpUrlLog`]. [`Self::WellKnownProbe`] is
+/// transparent: it shows the probe's message and hands on its source.
 pub enum DiscoveryJmapResolveError {
     /// An error occurred during the `.well-known/jmap` probe step.
-    #[error(transparent)]
-    DiscoveryWellKnown(#[from] DiscoveryJmapWellKnownError),
+    WellKnownProbe(DiscoveryJmapWellKnownError),
     /// The domain or the SRV record yielded a host/port that is not a
     /// host name, or a URL that could not be parsed.
-    #[error("RFC 8620 resolve built an invalid origin URL `{}`: {}", HttpUrlLog(.0), .1)]
-    InvalidOrigin(String, #[source] url::ParseError),
+    InvalidOrigin(String, url::ParseError),
     /// No JMAP session resource was found at the resolved origin.
-    #[error("RFC 8620 resolve found no JMAP session on `{}`", HttpUrlLog(.0.as_str()))]
     NotFound(Url),
+}
+
+impl fmt::Display for DiscoveryJmapResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WellKnownProbe(err) => fmt::Display::fmt(err, f),
+            Self::InvalidOrigin(raw, _) => write!(
+                f,
+                "RFC 8620 resolve built an invalid origin URL `{}`",
+                HttpUrlLog(raw)
+            ),
+            Self::NotFound(url) => write!(
+                f,
+                "RFC 8620 resolve found no JMAP session on `{}`",
+                HttpUrlLog(url.as_str())
+            ),
+        }
+    }
+}
+
+impl Error for DiscoveryJmapResolveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::WellKnownProbe(err) => err.source(),
+            Self::InvalidOrigin(_, err) => Some(err),
+            Self::NotFound(_) => None,
+        }
+    }
+}
+
+impl From<DiscoveryJmapWellKnownError> for DiscoveryJmapResolveError {
+    fn from(err: DiscoveryJmapWellKnownError) -> Self {
+        Self::WellKnownProbe(err)
+    }
 }
 
 impl fmt::Debug for DiscoveryJmapResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DiscoveryWellKnown(err) => {
-                f.debug_tuple("DiscoveryWellKnown").field(err).finish()
-            }
+            Self::WellKnownProbe(err) => f.debug_tuple("WellKnownProbe").field(err).finish(),
             Self::InvalidOrigin(raw, err) => f
                 .debug_tuple("InvalidOrigin")
                 .field(&HttpUrlLog(raw))

@@ -17,7 +17,7 @@
 //!
 //! [`discovery_http_walk`]: crate::shared::walk::discovery_http_walk
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
@@ -27,7 +27,6 @@ use io_http::{
 };
 use log::trace;
 use serde_json::Value;
-use thiserror::Error;
 use url::Url;
 
 use crate::{coroutine::DiscoveryHttpIo, rfc9110::auth_schemes, shared::walk::discovery_http_walk};
@@ -36,11 +35,32 @@ use crate::{coroutine::DiscoveryHttpIo, rfc9110::auth_schemes, shared::walk::dis
 const JMAP_CORE: &str = "urn:ietf:params:jmap:core";
 
 /// Errors emitted by [`discovery_jmap_well_known_probe`].
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryJmapWellKnownError {
     /// The underlying HTTP exchange failed.
-    #[error("JMAP well-known probe failed: {0}")]
-    Http(#[from] HttpSendError),
+    Http(HttpSendError),
+}
+
+impl fmt::Display for DiscoveryJmapWellKnownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(_) => f.write_str("JMAP well-known probe failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryJmapWellKnownError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Http(err) => Some(err),
+        }
+    }
+}
+
+impl From<HttpSendError> for DiscoveryJmapWellKnownError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Http(err)
+    }
 }
 
 /// The JMAP Session resource located by the probe: its URL and the

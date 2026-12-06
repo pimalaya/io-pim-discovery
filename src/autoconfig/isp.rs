@@ -10,7 +10,7 @@
 //!
 //! [Autoconfiguration]: https://wiki.mozilla.org/Thunderbird:Autoconfiguration
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     format,
@@ -19,7 +19,6 @@ use alloc::{
 
 use io_free::io::Io;
 use io_http::rfc3986::redact::HttpUrlLog;
-use thiserror::Error;
 use url::{Host, ParseError, Url};
 
 use crate::{
@@ -29,17 +28,40 @@ use crate::{
 };
 
 /// Errors that can occur during a single ISP autoconfig HTTP exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryIspError {
     /// The ISP autoconfig response body was not valid UTF-8.
-    #[error("ISP call returned invalid UTF-8 body")]
-    Utf8(#[source] FromUtf8Error),
+    Utf8(FromUtf8Error),
     /// The ISP autoconfig response body was not valid autoconfig XML.
-    #[error("ISP call returned invalid XML body")]
-    Xml(#[source] serde_xml_rs::Error),
+    Xml(serde_xml_rs::Error),
     /// The underlying HTTP GET failed.
-    #[error(transparent)]
-    Http(#[from] DiscoveryHttpGetError),
+    Http(DiscoveryHttpGetError),
+}
+
+impl fmt::Display for DiscoveryIspError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Utf8(_) => f.write_str("ISP call returned invalid UTF-8 body"),
+            Self::Xml(_) => f.write_str("ISP call returned invalid XML body"),
+            Self::Http(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for DiscoveryIspError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Utf8(err) => Some(err),
+            Self::Xml(err) => Some(err),
+            Self::Http(err) => err.source(),
+        }
+    }
+}
+
+impl From<DiscoveryHttpGetError> for DiscoveryIspError {
+    fn from(err: DiscoveryHttpGetError) -> Self {
+        Self::Http(err)
+    }
 }
 
 /// The autoconfig document [`discovery_isp_get`] fetched.

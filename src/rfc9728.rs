@@ -10,7 +10,7 @@
 //!
 //! Refs: <https://datatracker.ietf.org/doc/html/rfc9728>
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
@@ -19,7 +19,6 @@ use io_http::{
     coroutine::HttpSendError, rfc3986::redact::HttpUrlLog, rfc9110::challenge::HttpChallenge,
 };
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -132,16 +131,12 @@ pub fn challenge_resource_metadata(value: &str) -> Option<Url> {
 ///
 /// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
 /// URLs through io-http's [`HttpUrlLog`].
-#[derive(Error)]
 pub enum DiscoveryOauthResourceResolveError {
     /// Sending the HTTP metadata request failed.
-    #[error("Metadata fetch failed: {0}")]
-    SendHttpFetch(#[from] HttpSendError),
+    SendHttpFetch(HttpSendError),
     /// The metadata JSON response could not be parsed.
-    #[error(transparent)]
-    ParseHttpResponse(#[from] serde_json::Error),
+    ParseHttpResponse(serde_json::Error),
     /// The metadata endpoint answered with a redirect not followed.
-    #[error("Unexpected redirection {code} to {}", HttpUrlLog(.url.as_str()))]
     Redirect {
         /// Location the server redirected to.
         url: Url,
@@ -149,18 +144,70 @@ pub enum DiscoveryOauthResourceResolveError {
         code: u16,
     },
     /// The metadata endpoint answered with an unexpected status.
-    #[error("Unexpected status {code} fetching resource metadata")]
     Status {
         /// HTTP status code returned.
         code: u16,
     },
     /// The metadata names this resource, not the one asked.
-    #[error("Resource metadata names another resource {}", HttpUrlLog(.0.as_str()))]
     Resource(Url),
     /// The metadata URL, the resource or a server it names is not
     /// `https`.
-    #[error("Resource metadata URL {} is not https", HttpUrlLog(.0.as_str()))]
     NotHttps(Url),
+}
+
+impl fmt::Display for DiscoveryOauthResourceResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SendHttpFetch(_) => f.write_str("Metadata fetch failed"),
+            Self::ParseHttpResponse(err) => fmt::Display::fmt(err, f),
+            Self::Redirect { url, code } => {
+                write!(
+                    f,
+                    "Unexpected redirection {code} to {}",
+                    HttpUrlLog(url.as_str())
+                )
+            }
+            Self::Status { code } => {
+                write!(f, "Unexpected status {code} fetching resource metadata")
+            }
+            Self::Resource(url) => {
+                write!(
+                    f,
+                    "Resource metadata names another resource {}",
+                    HttpUrlLog(url.as_str())
+                )
+            }
+            Self::NotHttps(url) => {
+                write!(
+                    f,
+                    "Resource metadata URL {} is not https",
+                    HttpUrlLog(url.as_str())
+                )
+            }
+        }
+    }
+}
+
+impl Error for DiscoveryOauthResourceResolveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::SendHttpFetch(err) => Some(err),
+            Self::ParseHttpResponse(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for DiscoveryOauthResourceResolveError {
+    fn from(err: HttpSendError) -> Self {
+        Self::SendHttpFetch(err)
+    }
+}
+
+impl From<serde_json::Error> for DiscoveryOauthResourceResolveError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::ParseHttpResponse(err)
+    }
 }
 
 impl fmt::Debug for DiscoveryOauthResourceResolveError {

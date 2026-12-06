@@ -18,10 +18,11 @@
 //!
 //! [`context`]: crate::rfc6764::context
 
+use core::{error::Error, fmt};
+
 use io_free::io::Io;
 use io_http::{coroutine::HttpSendError, rfc3986::redact::HttpUrlLog};
 use log::trace;
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -34,11 +35,32 @@ use crate::{
 };
 
 /// Errors emitted by [`discovery_dav_well_known_probe`].
-#[derive(Debug, Error)]
-pub enum DiscoveryWellKnownError {
+#[derive(Debug)]
+pub enum DiscoveryDavWellKnownProbeError {
     /// The underlying HTTP exchange failed.
-    #[error("DAV well-known probe failed: {0}")]
-    Http(#[from] HttpSendError),
+    Http(HttpSendError),
+}
+
+impl fmt::Display for DiscoveryDavWellKnownProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(_) => f.write_str("DAV well-known probe failed"),
+        }
+    }
+}
+
+impl Error for DiscoveryDavWellKnownProbeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Http(err) => Some(err),
+        }
+    }
+}
+
+impl From<HttpSendError> for DiscoveryDavWellKnownProbeError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Http(err)
+    }
 }
 
 /// Probes `.well-known/{service}` on `origin`, a scheme + host + port
@@ -48,7 +70,7 @@ pub async fn discovery_dav_well_known_probe<V: DiscoveryHttpIo>(
     io: Io<V>,
     origin: &Url,
     service: DiscoveryDavService,
-) -> Result<Option<Url>, DiscoveryWellKnownError> {
+) -> Result<Option<Url>, DiscoveryDavWellKnownProbeError> {
     let mut url = origin.clone();
     url.set_path(service.well_known_path());
 

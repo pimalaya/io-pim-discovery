@@ -9,13 +9,14 @@
 //! mechanism on a host of its own.
 //!
 //! The DNS connections open direct ([`DISCOVERY_DNS_PROFILE`]), the
-//! HTTP ones through the proxy of the environment. A DNS-over-TCP read
-//! waits [`DISCOVERY_DNS_READ_TIMEOUT`] at most; every other read,
-//! connect, TLS handshake and write waits [`DISCOVERY_READ_TIMEOUT`], as
-//! the library's std client does by default. The host follows no
-//! redirect itself: a redirect the coroutine may follow is decided as
-//! the coroutine proposes. In secure-only mode, a plain `http` exchange
-//! is refused before any connection.
+//! HTTP ones through the proxy of the environment. A DNS-over-TCP
+//! connect, write or read waits [`DISCOVERY_DNS_READ_TIMEOUT`] at most;
+//! the connect, the TLS handshake, each write and each read of an HTTP
+//! exchange wait [`DISCOVERY_READ_TIMEOUT`], as the library's std client
+//! does by default. The host follows no redirect itself: a redirect the
+//! coroutine may follow is decided as the coroutine proposes. In
+//! secure-only mode, a plain `http` exchange is refused before any
+//! connection.
 
 use std::{
     future::Future,
@@ -38,7 +39,7 @@ use url::Url;
 use crate::{
     client::{
         DISCOVERY_DNS_PROFILE, DISCOVERY_DNS_READ_TIMEOUT, DISCOVERY_READ_TIMEOUT, DiscoveryClient,
-        DiscoveryClientError,
+        DiscoveryClientError, discovery_request_timeout,
     },
     coroutine::{Discovery, DiscoveryOutput, DiscoveryYield},
 };
@@ -75,8 +76,6 @@ impl DiscoveryCliHost {
         let mut net = NetHost::new(tls, Proxy::default());
         net.set_profile(DISCOVERY_DNS_PROFILE, Tls::default(), Proxy::None);
         net.set_read_timeout(Some(DISCOVERY_READ_TIMEOUT));
-        net.set_connect_timeout(Some(DISCOVERY_READ_TIMEOUT));
-        net.set_write_timeout(Some(DISCOVERY_READ_TIMEOUT));
 
         Self {
             net,
@@ -87,9 +86,10 @@ impl DiscoveryCliHost {
         }
     }
 
-    /// Runs a coroutine over [`Discovery`] to completion. A read asking
-    /// no timeout of its own outside the layer is a DNS-over-TCP one,
-    /// and waits [`DISCOVERY_DNS_READ_TIMEOUT`].
+    /// Runs a coroutine over [`Discovery`] to completion. A network
+    /// request outside the layer is a DNS-over-TCP one: its connect, its
+    /// write and a read asking no timeout of its own wait
+    /// [`DISCOVERY_DNS_READ_TIMEOUT`].
     fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
         let Self {
             net,
@@ -106,6 +106,12 @@ impl DiscoveryCliHost {
                 PumpState::Yielded { request, answer } => (request, answer),
                 PumpState::Complete(output) => break output,
             };
+
+            let read_timeout = Some(DISCOVERY_READ_TIMEOUT);
+            let dns_read_timeout = Some(DISCOVERY_DNS_READ_TIMEOUT);
+            let timeout = discovery_request_timeout(&request, read_timeout, dns_read_timeout);
+            net.set_connect_timeout(timeout);
+            net.set_write_timeout(timeout);
 
             match request {
                 DiscoveryYield::Net(NetYield::Connect(mut to)) => {

@@ -36,7 +36,7 @@ Under the `client` feature, without std and without pimalaya-stream, the crate S
 - THEN the four lookups run through its `run`
 
 ### Requirement: Std client
-Under `std`, `DiscoveryClientStd` SHALL implement the trait pair over pimalaya-stream's `NetHost`, io-http's layer answering the HTTP exchanges with one connection per origin, the network requests answered by the host. It SHALL open its DNS-over-TCP connections direct, its HTTP connections with the TLS and the proxy of its options, offer `http/1.1` through ALPN unless the options name protocols, decide each redirect as the coroutine proposes, bound each DNS-over-TCP read by 10 s (`dns_read_timeout`) and each other read, every connect (the DNS-over-TCP ones included), TLS handshake and write by 60 s (`read_timeout`) unless the options say otherwise, and, in secure-only mode, refuse every plain `http` exchange before any connection. It SHALL keep its HTTP connections across calls in its layer, one per origin; its DNS-over-TCP connections last one call. Its `Debug` SHALL show the resolver redacted and nothing of the host.
+Under `std`, `DiscoveryClientStd` SHALL implement the trait pair over pimalaya-stream's `NetHost`, io-http's layer answering the HTTP exchanges with one connection per origin, the network requests answered by the host. It SHALL open its DNS-over-TCP connections direct, its HTTP connections with the TLS and the proxy of its options, offer `http/1.1` through ALPN unless the options name protocols, decide each redirect as the coroutine proposes, bound the connect, the write and each read of a DNS-over-TCP exchange by 10 s (`dns_read_timeout`, the read timeout standing for it when the options set none) and the connect, the TLS handshake, each write and each read of an HTTP exchange, a DNS-over-HTTPS lookup included, by 60 s (`read_timeout`) unless the options say otherwise, and, in secure-only mode, refuse every plain `http` exchange before any connection. It SHALL give its host the connect and write deadlines of each request before answering it, so that neither kind of exchange waits the deadline of the other. It SHALL keep its HTTP connections across calls in its layer, one per origin; its DNS-over-TCP connections last one call. Its `Debug` SHALL show the resolver redacted and nothing of the host.
 
 #### Scenario: A secure-only client
 - GIVEN a secure-only client
@@ -52,6 +52,16 @@ Under `std`, `DiscoveryClientStd` SHALL implement the trait pair over pimalaya-s
 - GIVEN an HTTP server accepting the connection and answering nothing
 - WHEN a probe runs on a client whose read timeout is 200 ms and whose DNS read timeout is 30 s
 - THEN it fails well within a second
+
+#### Scenario: The connect and the write of a lookup
+- GIVEN a client with its default options
+- WHEN a DNS-over-TCP lookup asks its connect, then its write
+- THEN each waits 10 s at most, where the exchange of a DNS-over-HTTPS lookup or of a probe waits 60 s
+
+#### Scenario: A TLS handshake after a lookup
+- GIVEN a client whose read timeout is 200 ms and whose DNS read timeout is 30 s, which just ran a DNS-over-TCP lookup
+- WHEN a probe opens an `https` connection to a server accepting it and answering nothing
+- THEN the connect fails with a timeout well within a second
 
 ### Requirement: DNS connections per coroutine
 A coroutine making several DNS lookups against a `tcp://` resolver SHALL keep one connection for all of them, opened at the first and closed when the coroutine ends, whatever its outcome. A lookup on a kept connection lost before its answer, the read timing out or interrupted apart, SHALL be asked once more on a new connection. A kept connection holding bytes past the last answer, or its end, SHALL be closed before the next question, and a connection whose exchange failed SHALL be closed. A DNS-over-HTTPS lookup rides the host's HTTP connection: a POST lost on a reused connection is not sent again by io-http's layer, which resends safe methods only, and fails the lookup with its network error.

@@ -131,16 +131,18 @@ use crate::shared::dns::{
 pub const IO: Io<Discovery> = Io::new();
 
 /// How long a read of [`DiscoveryClientStd`] waits for an HTTP server
-/// (a DNS-over-HTTPS resolver included), and how long a connect, a TLS
-/// handshake or a write waits, by default: 60 s, as across the family.
+/// (a DNS-over-HTTPS resolver included), and how long the connect, the
+/// TLS handshake and each write of an HTTP exchange wait, by default:
+/// 60 s, as across the family.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub const DISCOVERY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long a read of [`DiscoveryClientStd`] waits for a DNS-over-TCP
-/// resolver, by default: 10 s, as the `tcp` stream factory of 0.15
-/// waited. A resolver answers in milliseconds or not at all, and the
-/// compose orchestrator checks it before anything relies on it.
+/// How long a connect, a write or a read of [`DiscoveryClientStd`]
+/// waits for a DNS-over-TCP resolver, by default: 10 s, as the `tcp`
+/// stream factory of 0.15 waited. A resolver answers in milliseconds or
+/// not at all, and the compose orchestrator checks it before anything
+/// relies on it.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub const DISCOVERY_DNS_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -898,8 +900,8 @@ discovery_client_methods! {
 ///
 /// The default uses the TLS backend default, resolves the HTTP proxy
 /// from the environment, waits [`DISCOVERY_DNS_READ_TIMEOUT`] for a
-/// DNS-over-TCP read and [`DISCOVERY_READ_TIMEOUT`] for any other, and
-/// sends plain HTTP requests.
+/// DNS-over-TCP resolver and [`DISCOVERY_READ_TIMEOUT`] for an HTTP
+/// server, and sends plain HTTP requests.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[derive(Clone, Debug)]
@@ -915,12 +917,13 @@ pub struct DiscoveryClientStdOptions {
     /// ([`DISCOVERY_DNS_PROFILE`]).
     pub proxy: Proxy,
     /// How long a read waits for an HTTP server (a DNS-over-HTTPS
-    /// resolver included), `None` waiting for ever. It bounds every
-    /// connect (the DNS-over-TCP ones included), TLS handshake and write
+    /// resolver included), `None` waiting for ever. It bounds the
+    /// connect, the TLS handshake and each write of an HTTP exchange
     /// too.
     pub read_timeout: Option<Duration>,
-    /// How long a read waits for a DNS-over-TCP resolver, `None` leaving
-    /// it to `read_timeout`. A zero timeout reads without blocking, as
+    /// How long a read waits for a DNS-over-TCP resolver, and the
+    /// connect and the write before it, `None` leaving them to
+    /// `read_timeout`. A zero timeout reads without blocking, as
     /// pimalaya-stream's `NetHost` reads one.
     pub dns_read_timeout: Option<Duration>,
     /// Refuses every plain `http` exchange before any connection, as
@@ -947,9 +950,10 @@ impl Default for DiscoveryClientStdOptions {
 ///
 /// The DNS-over-TCP connections open with [`DISCOVERY_DNS_PROFILE`],
 /// direct, the HTTP ones with the TLS and the proxy of the options. A
-/// DNS-over-TCP read waits the options' `dns_read_timeout`, any other
-/// read their `read_timeout`. A redirect is decided as the coroutine
-/// proposes, as io-http's layer answers it.
+/// DNS-over-TCP connect, write or read waits the options'
+/// `dns_read_timeout`, those of an HTTP exchange their `read_timeout`.
+/// A redirect is decided as the coroutine proposes, as io-http's layer
+/// answers it.
 ///
 /// Nothing is sent until the first method runs: the connections open
 /// as the requests need them. The HTTP connections live in the layer
@@ -965,6 +969,7 @@ pub struct DiscoveryClientStd {
     host: NetHost,
     buffers: ReadBuffers,
     layer: HttpLayer,
+    read_timeout: Option<Duration>,
     dns_read_timeout: Option<Duration>,
     /// The DNS resolver the lookups ask.
     pub resolver: Url,
@@ -1010,13 +1015,12 @@ impl DiscoveryClientStd {
         let mut host = NetHost::new(tls, proxy);
         host.set_profile(DISCOVERY_DNS_PROFILE, Tls::default(), Proxy::None);
         host.set_read_timeout(read_timeout);
-        host.set_connect_timeout(read_timeout);
-        host.set_write_timeout(read_timeout);
 
         Self {
             host,
             buffers: ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
             layer,
+            read_timeout,
             dns_read_timeout,
             resolver,
             secure_only,
@@ -1038,9 +1042,11 @@ impl DiscoveryClientStd {
     /// Runs a coroutine over [`Discovery`] to completion: the network
     /// requests answered by the host (a connect with
     /// [`DISCOVERY_DNS_PROFILE`], a read with no timeout of its own
-    /// with the DNS read timeout, since the only reads asked outside the
-    /// layer are DNS-over-TCP ones), an exchange by the layer over the
-    /// host, a redirect as the coroutine proposes.
+    /// with the DNS read timeout, since the only requests asked outside
+    /// the layer are DNS-over-TCP ones), an exchange by the layer over
+    /// the host, a redirect as the coroutine proposes. The host takes
+    /// the connect and write timeouts of each request before answering
+    /// it.
     ///
     /// The coroutine comes behind a trait object, so this loop compiles
     /// once per output type, not once per method.
@@ -1049,6 +1055,7 @@ impl DiscoveryClientStd {
             host,
             buffers,
             layer,
+            read_timeout,
             dns_read_timeout,
             secure_only,
             ..
@@ -1061,6 +1068,10 @@ impl DiscoveryClientStd {
                 PumpState::Yielded { request, answer } => (request, answer),
                 PumpState::Complete(output) => break output,
             };
+
+            let timeout = discovery_request_timeout(&request, *read_timeout, *dns_read_timeout);
+            host.set_connect_timeout(timeout);
+            host.set_write_timeout(timeout);
 
             match request {
                 DiscoveryYield::Net(NetYield::Connect(mut to)) => {
@@ -1108,16 +1119,33 @@ fn net<O>(
     }
 }
 
+/// How long the connect and each write answering `request` wait at
+/// most: `dns_timeout`, or `timeout` without one, for a network request,
+/// which outside io-http's layer is a DNS-over-TCP one, and `timeout`
+/// for any other.
+#[cfg(feature = "std")]
+pub(crate) fn discovery_request_timeout(
+    request: &DiscoveryYield,
+    timeout: Option<Duration>,
+    dns_timeout: Option<Duration>,
+) -> Option<Duration> {
+    match request {
+        DiscoveryYield::Net(_) => dns_timeout.or(timeout),
+        DiscoveryYield::Send(_) | DiscoveryYield::RedirectDecide(_) => timeout,
+    }
+}
+
 #[cfg(feature = "std")]
 impl fmt::Debug for DiscoveryClientStd {
-    /// Shows the resolver redacted, the secure-only flag, the DNS read
-    /// timeout and the layer, not the host, whose settings are the
+    /// Shows the resolver redacted, the secure-only flag, the two
+    /// timeouts and the layer, not the host, whose settings are the
     /// options' to show, nor the read buffers, which may hold the bytes
     /// of a response.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DiscoveryClientStd")
             .field("resolver", &HttpUrlLog(self.resolver.as_str()))
             .field("secure_only", &self.secure_only)
+            .field("read_timeout", &self.read_timeout)
             .field("dns_read_timeout", &self.dns_read_timeout)
             .field("layer", &self.layer)
             .finish_non_exhaustive()
@@ -1287,7 +1315,7 @@ mod tests {
     #[cfg(feature = "std")]
     mod std {
         use std::{
-            io::ErrorKind,
+            io::{ErrorKind, Read, Write},
             net::TcpListener,
             thread,
             time::{Duration, Instant},
@@ -1302,11 +1330,13 @@ mod tests {
 
         use crate::{
             client::{
-                DISCOVERY_DNS_READ_TIMEOUT, DiscoveryClient, DiscoveryClientError,
-                DiscoveryClientStd, DiscoveryClientStdOptions,
+                DISCOVERY_DNS_READ_TIMEOUT, DISCOVERY_READ_TIMEOUT, DiscoveryClient,
+                DiscoveryClientError, DiscoveryClientStd, DiscoveryClientStdOptions, IO,
+                discovery_request_timeout,
             },
-            rfc9110::DiscoveryAuthProbeError,
-            shared::dns::DiscoveryDnsProbeError,
+            rfc9110::{DiscoveryAuthProbeError, discovery_auth_probe},
+            script::*,
+            shared::dns::{DiscoveryDnsProbeError, discovery_dns_probe},
         };
 
         fn opts() -> DiscoveryClientStdOptions {
@@ -1416,6 +1446,90 @@ mod tests {
                 DiscoveryClientStdOptions::default().dns_read_timeout,
                 Some(DISCOVERY_DNS_READ_TIMEOUT)
             );
+        }
+
+        /// The connect and the write of a DNS-over-TCP exchange wait the
+        /// DNS timeout, as its read does, or the read timeout without
+        /// one; an HTTP exchange, a DNS-over-HTTPS lookup included, keeps
+        /// the read timeout.
+        #[test]
+        fn a_dns_over_tcp_request_waits_the_dns_timeout() {
+            let timeout = Some(DISCOVERY_READ_TIMEOUT);
+            let dns_timeout = Some(DISCOVERY_DNS_READ_TIMEOUT);
+
+            let resolver = Url::parse("tcp://127.0.0.1:53").unwrap();
+            let lookup = discovery_dns_probe(IO, &resolver, "example.org");
+            let lookup = script(lookup, vec![dns(&dns_header(0))]);
+            assert_eq!(lookup.connects().len(), 1);
+            assert_eq!(lookup.writes().len(), 1);
+
+            for request in &lookup.asked {
+                let asked = discovery_request_timeout(request, timeout, dns_timeout);
+                assert_eq!(asked, dns_timeout);
+
+                let asked = discovery_request_timeout(request, timeout, None);
+                assert_eq!(asked, timeout);
+            }
+
+            let resolver = Url::parse("https://dns.example/dns-query").unwrap();
+            let lost = fail(HttpSendError::Net(NetError::Eof));
+            let lookup = discovery_dns_probe(IO, &resolver, "example.org");
+            let lookup = script(lookup, vec![lost]);
+            assert_eq!(lookup.requests().len(), 1);
+
+            let url = Url::parse("https://example.org/").unwrap();
+            let probe = script(discovery_auth_probe(IO, &url), vec![send(401, b"")]);
+            assert_eq!(probe.requests().len(), 1);
+
+            for request in lookup.asked.iter().chain(&probe.asked) {
+                let asked = discovery_request_timeout(request, timeout, dns_timeout);
+                assert_eq!(asked, timeout);
+            }
+        }
+
+        /// A local resolver answering `NOERROR` to one question.
+        fn answering() -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut len = [0u8; 2];
+                stream.read_exact(&mut len).unwrap();
+                let mut query = vec![0; u16::from_be_bytes(len) as usize];
+                stream.read_exact(&mut query).unwrap();
+
+                let answer = dns_frame(&dns_stamp(&query, &dns_header(0)));
+                stream.write_all(&answer).unwrap();
+            });
+            port
+        }
+
+        /// The client gives its host the timeouts of each request: after
+        /// a DNS-over-TCP lookup, a TLS handshake against a server gone
+        /// silent fails at the read timeout, not at the DNS one.
+        #[test]
+        fn an_http_connect_waits_the_read_timeout_after_a_dns_lookup() {
+            let resolver = Url::parse(&format!("tcp://127.0.0.1:{}", answering())).unwrap();
+            let opts = DiscoveryClientStdOptions {
+                read_timeout: Some(Duration::from_millis(200)),
+                dns_read_timeout: Some(Duration::from_secs(30)),
+                ..opts()
+            };
+            let mut client = DiscoveryClientStd::new(resolver, opts);
+            assert!(client.dns_probe("example.org").unwrap().is_answer());
+
+            let url = Url::parse(&format!("https://127.0.0.1:{}/", silent())).unwrap();
+            let started = Instant::now();
+            let err = client.auth_probe(&url).unwrap_err();
+
+            assert!(
+                matches!(
+                    err.http_send_error(),
+                    Some(HttpSendError::Connect(NetError::TimedOut))
+                ),
+                "{err:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
         }
 
         /// The client offers `http/1.1` through ALPN unless the options

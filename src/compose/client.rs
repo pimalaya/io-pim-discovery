@@ -1,26 +1,34 @@
-//! # Standard, blocking compose client
+//! # Standard, blocking compose orchestrator
 //!
-//! [`DiscoveryComposeClientStd`] orchestrates the discovery bricks in parallel:
-//! one OS thread per mechanism, each pumping its coroutine through
-//! its own [`DiscoveryStreamPool`], the outputs reduced in mechanism-priority
-//! order by the pure [`DiscoveryConfigCollector`]. A final probe pass then
-//! asks each collected HTTP endpoint which authentication schemes it
-//! advertises on its unauthenticated 401 (PACC §5.4.2) and refines
-//! the config's password and bearer methods accordingly, one thread
-//! per config.
+//! [`DiscoveryCompose`] orchestrates the discovery mechanisms in
+//! parallel: one OS thread per mechanism, each running its coroutines
+//! on a client of its own, built by the function the orchestrator was
+//! given, the outputs reduced in mechanism-priority order by the pure
+//! [`DiscoveryConfigCollector`]. A final probe pass then asks each
+//! collected HTTP endpoint which authentication schemes it advertises
+//! on its unauthenticated 401 (PACC §5.4.2) and refines the config's
+//! password and bearer methods accordingly, one thread per config.
+//!
+//! The orchestrator runs over any implementation of the
+//! [`DiscoveryClient`] trait: [`DiscoveryComposeClientStd`] runs it on
+//! [`DiscoveryClientStd`], an application on hosts of its own (the
+//! `pim-discovery` binary does). A fresh client per mechanism keeps
+//! the mechanisms apart: each opens its own connections.
 //!
 //! Mechanism failures are logged and skipped: only an invalid email
 //! address, a domain that is not a host name or an unusable resolver
 //! fails the whole compose. Mechanisms irrelevant to the requested
 //! services are never started.
 //!
-//! [`compose_all`](DiscoveryComposeClientStd::compose_all) waits for
-//! every mechanism to finish. [`compose_all_within`](DiscoveryComposeClientStd::compose_all_within)
-//! bounds that wait to a deadline for interactive callers: each
-//! mechanism runs on its own detached thread and any still running at
-//! the deadline is abandoned, so a single unreachable endpoint cannot
-//! stall the whole discovery.
+//! [`compose_all`](DiscoveryCompose::compose_all) waits for every
+//! mechanism to finish.
+//! [`compose_all_within`](DiscoveryCompose::compose_all_within) bounds
+//! that wait to a deadline for interactive callers: each mechanism runs
+//! on its own detached thread and any still running at the deadline is
+//! abandoned, so a single unreachable endpoint cannot stall the whole
+//! discovery.
 
+use core::fmt;
 use std::{
     sync::{Arc, mpsc},
     thread,
@@ -36,55 +44,47 @@ use alloc::{
     vec::Vec,
 };
 
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
-use pimalaya_stream::tls::Tls;
 use thiserror::Error;
 use url::{Host, Url};
 
 #[cfg(feature = "autoconfig")]
 use crate::autoconfig::{
-    cname::DiscoveryDnsCname,
-    isp::DiscoveryIsp,
-    mailconf::DiscoveryMailconf,
-    mx::{DiscoveryDnsMx, mx_base_domain},
+    isp::{
+        discovery_isp_db_url, discovery_isp_fallback_url, discovery_isp_host_url,
+        discovery_isp_main_url,
+    },
+    mx::mx_base_domain,
 };
 #[cfg(feature = "rfc8414")]
 use crate::compose::config::DiscoveryAuthMethod;
 #[cfg(feature = "autoconfig")]
 use crate::compose::config::DiscoveryConfigSource;
-#[cfg(any(feature = "rfc6764", feature = "rfc9728"))]
 use crate::compose::config::DiscoveryEndpoint;
 #[cfg(feature = "pacc")]
-use crate::pacc::discover::DiscoveryPacc;
-#[cfg(feature = "rfc6186")]
-use crate::rfc6186::discover::DiscoverySrv;
+use crate::pacc::discover::discovery_pacc_url;
 #[cfg(feature = "rfc6764")]
-use crate::rfc6764::{
-    resolve::DiscoveryDavResolve, service::DiscoveryDavService, well_known::DiscoveryWellKnown,
-};
+use crate::rfc6764::service::DiscoveryDavService;
 #[cfg(feature = "rfc8414")]
-use crate::rfc8414::{DiscoveryOauthServerMetadata, DiscoveryOauthServerResolve};
-#[cfg(feature = "rfc8620")]
-use crate::rfc8620::resolve::DiscoveryJmapResolve;
-#[cfg(feature = "rfc8620")]
-use crate::rfc9110::DiscoveryProbeAuth;
+use crate::rfc8414::DiscoveryOauthServerMetadata;
 #[cfg(feature = "rfc9728")]
-use crate::rfc9728::{DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolve};
+use crate::rfc9728::DiscoveryOauthResourceMetadata;
 use crate::{
+    client::{DiscoveryClient, DiscoveryClientStd, DiscoveryClientStdOptions},
     compose::{
         collect::DiscoveryConfigCollector,
         config::{DiscoveryConfigTrust, DiscoveryService, DiscoveryServiceConfig},
         providers::DiscoveryKnownProvider,
     },
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-    shared::{dns::DiscoveryDnsProbe, pool::DiscoveryStreamPool},
 };
 
-const READ_BUFFER_SIZE: usize = 8 * 1024;
-
-/// Errors returned by [`DiscoveryComposeClientStd`].
-#[derive(Debug, Error)]
-pub enum DiscoveryComposeClientStdError {
+/// Errors returned by [`DiscoveryCompose`].
+///
+/// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
+/// resolver through io-http's [`HttpUrlLog`].
+#[derive(Error)]
+pub enum DiscoveryComposeError {
     /// The input is not a valid `local@domain` email address.
     #[error("Email address `{0}` is missing the `@` separator")]
     InvalidEmail(String),
@@ -92,25 +92,74 @@ pub enum DiscoveryComposeClientStdError {
     #[error("Domain `{0}` is not a valid host name")]
     InvalidDomain(String),
     /// Secure-only mode refuses a resolver reached over plain HTTP.
-    #[error("DNS resolver `{0}` is plain HTTP, refused in secure-only mode")]
+    #[error("DNS resolver `{}` is plain HTTP, refused in secure-only mode", HttpUrlLog(.0.as_str()))]
     PlainResolver(Url),
     /// The resolver did not answer, or answered with a failure: every
     /// DNS-backed mechanism would come back empty.
-    #[error("DNS resolver `{resolver}` cannot be used: {reason}")]
-    Resolver { resolver: Url, reason: String },
+    #[error("DNS resolver `{}` cannot be used: {reason}", HttpUrlLog(.resolver.as_str()))]
+    Resolver {
+        /// The resolver asked.
+        resolver: Url,
+        /// Why it cannot be used.
+        reason: String,
+    },
 }
 
-/// Std-blocking parallel compose orchestrator.
-pub struct DiscoveryComposeClientStd {
-    dns: Url,
-    tls: Tls,
+impl fmt::Debug for DiscoveryComposeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEmail(email) => f.debug_tuple("InvalidEmail").field(email).finish(),
+            Self::InvalidDomain(domain) => f.debug_tuple("InvalidDomain").field(domain).finish(),
+            Self::PlainResolver(url) => f
+                .debug_tuple("PlainResolver")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+            Self::Resolver { resolver, reason } => f
+                .debug_struct("Resolver")
+                .field("resolver", &HttpUrlLog(resolver.as_str()))
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
+/// The function building a client for one mechanism, refusing plain
+/// HTTP at its transport when given `true` (secure-only).
+type DiscoveryClientFn<C> = dyn Fn(bool) -> C + Send + Sync;
+
+/// Std-blocking parallel compose orchestrator, running each mechanism
+/// on a client of its own.
+pub struct DiscoveryCompose<C> {
+    new_client: Arc<DiscoveryClientFn<C>>,
+    resolver: Url,
     secure_only: bool,
 }
 
+/// The orchestrator over [`DiscoveryClientStd`].
+pub type DiscoveryComposeClientStd = DiscoveryCompose<DiscoveryClientStd>;
+
+impl<C> Clone for DiscoveryCompose<C> {
+    fn clone(&self) -> Self {
+        Self {
+            new_client: self.new_client.clone(),
+            resolver: self.resolver.clone(),
+            secure_only: self.secure_only,
+        }
+    }
+}
+
+impl<C> fmt::Debug for DiscoveryCompose<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryCompose")
+            .field("resolver", &HttpUrlLog(self.resolver.as_str()))
+            .field("secure_only", &self.secure_only)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A single discovery mechanism the fan-out can run, dispatched by
-/// [`DiscoveryComposeClientStd::run_mechanism`]. Kept in one place so
-/// the bounded and unbounded fan-outs share the exact same priority
-/// order.
+/// [`DiscoveryCompose::run_mechanism`]. Kept in one place so the bounded
+/// and unbounded fan-outs share the exact same priority order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mechanism {
     Mx,
@@ -128,9 +177,9 @@ enum Mechanism {
     Jmap,
 }
 
-/// The outcome of [`DiscoveryComposeClientStd::plan`]: the pure
-/// fixed-provider output (always reduced first, `None` when no rule
-/// matched) plus the parsed inputs and the ordered mechanisms to run.
+/// The outcome of [`DiscoveryCompose::plan`]: the pure fixed-provider
+/// output (always reduced first, `None` when no rule matched) plus the
+/// parsed inputs and the ordered mechanisms to run.
 struct Plan {
     provider_output: Option<Vec<DiscoveryServiceConfig>>,
     local: String,
@@ -138,14 +187,46 @@ struct Plan {
     mechanisms: Vec<Mechanism>,
 }
 
-impl DiscoveryComposeClientStd {
-    /// Builds a client that resolves DNS lookups through `dns` (a
-    /// `tcp://host:port` URL pointing at a DNS-over-TCP resolver) and
-    /// runs the HTTPS-bound mechanisms over `tls`.
-    pub fn new(dns: Url, tls: Tls) -> Self {
+impl DiscoveryCompose<DiscoveryClientStd> {
+    /// Builds an orchestrator whose mechanisms run on
+    /// [`DiscoveryClientStd`]s asking `resolver` (a `tcp://host:port`
+    /// DNS-over-TCP resolver or an RFC 8484 one), their HTTP
+    /// connections opened with the TLS and the proxy of `opts`, in
+    /// secure-only mode when `opts.secure_only` is set.
+    pub fn new(resolver: Url, opts: DiscoveryClientStdOptions) -> Self {
+        let secure_only = opts.secure_only;
+        let dns = resolver.clone();
+
+        let new_client = move |secure_only| {
+            let opts = DiscoveryClientStdOptions {
+                secure_only,
+                ..opts.clone()
+            };
+
+            DiscoveryClientStd::new(dns.clone(), opts)
+        };
+
         Self {
-            dns,
-            tls,
+            new_client: Arc::new(new_client),
+            resolver,
+            secure_only,
+        }
+    }
+}
+
+impl<C: DiscoveryClient + 'static> DiscoveryCompose<C> {
+    /// Builds an orchestrator running each mechanism on a client
+    /// `new_client` builds, which refuses every plain `http` exchange
+    /// at its transport when given `true` (secure-only, off until
+    /// [`Self::with_secure_only`]).
+    ///
+    /// `resolver` is the one its clients ask: the orchestrator refuses
+    /// it in secure-only mode when it is plain `http`, and names it in
+    /// its errors. No client is built until a mechanism runs.
+    pub fn from_fn(resolver: Url, new_client: impl Fn(bool) -> C + Send + Sync + 'static) -> Self {
+        Self {
+            new_client: Arc::new(new_client),
+            resolver,
             secure_only: false,
         }
     }
@@ -155,10 +236,20 @@ impl DiscoveryComposeClientStd {
     /// `http://` included), RFC 6764 builds no `http://` origin, and
     /// configs whose endpoint is `plain` or `http://` are dropped.
     /// STARTTLS endpoints are kept. DNS lookups still go to the
-    /// configured resolver.
+    /// configured resolver. The clients are built secure-only too.
     pub fn with_secure_only(mut self, secure_only: bool) -> Self {
         self.secure_only = secure_only;
         self
+    }
+
+    /// The resolver the clients ask.
+    pub fn resolver(&self) -> &Url {
+        &self.resolver
+    }
+
+    /// A fresh client, for one mechanism.
+    fn client(&self) -> C {
+        (self.new_client)(self.secure_only)
     }
 
     /// Checks that the resolver answers before anything relies on it:
@@ -169,20 +260,19 @@ impl DiscoveryComposeClientStd {
     /// is not a host name before any request. Every `compose_*` entry
     /// point runs it first; callers of the single mechanisms run it
     /// themselves.
-    pub fn check_resolver(&self, input: &str) -> Result<(), DiscoveryComposeClientStdError> {
-        if self.secure_only && self.dns.scheme() == "http" {
-            return Err(DiscoveryComposeClientStdError::PlainResolver(
-                self.dns.clone(),
-            ));
+    pub fn check_resolver(&self, input: &str) -> Result<(), DiscoveryComposeError> {
+        if self.secure_only && self.resolver.scheme() == "http" {
+            return Err(DiscoveryComposeError::PlainResolver(self.resolver.clone()));
         }
 
-        let failed = |reason: String| DiscoveryComposeClientStdError::Resolver {
-            resolver: self.dns.clone(),
+        let failed = |reason: String| DiscoveryComposeError::Resolver {
+            resolver: self.resolver.clone(),
             reason,
         };
 
-        let probe = DiscoveryDnsProbe::new(domain_part(input)?, self.dns.clone());
-        match run(&mut self.pool(), probe) {
+        let domain = domain_part(input)?;
+
+        match self.client().dns_probe(&domain) {
             Ok(rcode) if rcode.is_answer() => Ok(()),
             Ok(rcode) => Err(failed(format!("answered {}", rcode.name()))),
             Err(err) => Err(failed(err.to_string())),
@@ -196,7 +286,7 @@ impl DiscoveryComposeClientStd {
         &self,
         email: &str,
         services: BTreeSet<DiscoveryService>,
-    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeClientStdError> {
+    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeError> {
         self.compose(email, services, false, None)
     }
 
@@ -214,7 +304,7 @@ impl DiscoveryComposeClientStd {
         email: &str,
         services: BTreeSet<DiscoveryService>,
         deadline: Duration,
-    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeClientStdError> {
+    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeError> {
         self.compose(email, services, false, Some(deadline))
     }
 
@@ -227,7 +317,7 @@ impl DiscoveryComposeClientStd {
         &self,
         email: &str,
         services: BTreeSet<DiscoveryService>,
-    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeClientStdError> {
+    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeError> {
         self.compose(email, services, true, None)
     }
 
@@ -241,7 +331,7 @@ impl DiscoveryComposeClientStd {
         &self,
         email: &str,
         services: BTreeSet<DiscoveryService>,
-    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeClientStdError> {
+    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeError> {
         let mut outputs = self.parallel_outputs(email, &services)?;
         self.resolve_dav_roots(&mut outputs, None);
 
@@ -351,7 +441,7 @@ impl DiscoveryComposeClientStd {
     /// nothing was advertised.
     #[cfg(feature = "rfc8620")]
     pub fn auth(&self, url: Url) -> Option<Vec<String>> {
-        match run(&mut self.pool(), DiscoveryProbeAuth::new(url)) {
+        match self.client().auth_probe(&url) {
             Ok(schemes) if !schemes.is_empty() => Some(schemes),
             _ => None,
         }
@@ -364,8 +454,7 @@ impl DiscoveryComposeClientStd {
     #[cfg(feature = "rfc8414")]
     pub fn oauth_server(&self, issuer: &Url) -> Option<DiscoveryOauthServerMetadata> {
         let well_known = DiscoveryOauthServerMetadata::well_known_url(issuer);
-        let resolve = DiscoveryOauthServerResolve::new(well_known, issuer.clone());
-        match run(&mut self.pool(), resolve) {
+        match self.client().oauth_server_resolve(&well_known, issuer) {
             Ok(metadata) => return Some(metadata),
             Err(err) => {
                 debug!("skip OAuth server metadata");
@@ -374,8 +463,7 @@ impl DiscoveryComposeClientStd {
         }
 
         let openid = DiscoveryOauthServerMetadata::openid_well_known_url(issuer);
-        let resolve = DiscoveryOauthServerResolve::new(openid, issuer.clone());
-        match run(&mut self.pool(), resolve) {
+        match self.client().oauth_server_resolve(&openid, issuer) {
             Ok(metadata) => Some(metadata),
             Err(err) => {
                 debug!("skip OpenID Connect Discovery metadata");
@@ -391,8 +479,7 @@ impl DiscoveryComposeClientStd {
     #[cfg(feature = "rfc9728")]
     pub fn oauth_resource(&self, resource: &Url) -> Option<DiscoveryOauthResourceMetadata> {
         let well_known = DiscoveryOauthResourceMetadata::well_known_url(resource);
-        let resolve = DiscoveryOauthResourceResolve::new(well_known, resource.clone());
-        match run(&mut self.pool(), resolve) {
+        match self.client().oauth_resource_resolve(&well_known, resource) {
             Ok(metadata) => Some(metadata),
             Err(err) => {
                 debug!("skip OAuth resource metadata");
@@ -408,16 +495,16 @@ impl DiscoveryComposeClientStd {
         services: BTreeSet<DiscoveryService>,
         first: bool,
         deadline: Option<Duration>,
-    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeClientStdError> {
+    ) -> Result<Vec<DiscoveryServiceConfig>, DiscoveryComposeError> {
         debug!("begin config compose");
-        trace!("email {email}, first: {first}, services: {services:?}, deadline: {deadline:?}");
+        trace!("first: {first}, services: {services:?}, deadline: {deadline:?}");
 
         let started = Instant::now();
         let mut outputs = match deadline {
             Some(deadline) => self.parallel_outputs_within(email, &services, deadline)?,
             None => self.parallel_outputs(email, &services)?,
         };
-        // Before the reduction, so it can prefer a resolved endpoint.
+
         let left = || deadline.map(|deadline| deadline.saturating_sub(started.elapsed()));
         self.resolve_dav_roots(&mut outputs, left());
         let mut collector = DiscoveryConfigCollector::new(services);
@@ -436,7 +523,7 @@ impl DiscoveryComposeClientStd {
         self.resolve_oauth(&mut configs, left());
 
         debug!("end of config compose");
-        trace!("{configs:?}");
+        trace!("{}", DiscoveryConfigsLog(&configs));
         Ok(configs)
     }
 
@@ -447,7 +534,7 @@ impl DiscoveryComposeClientStd {
         &self,
         email: &str,
         services: &BTreeSet<DiscoveryService>,
-    ) -> Result<Vec<Vec<DiscoveryServiceConfig>>, DiscoveryComposeClientStdError> {
+    ) -> Result<Vec<Vec<DiscoveryServiceConfig>>, DiscoveryComposeError> {
         let Plan {
             provider_output,
             local,
@@ -456,8 +543,6 @@ impl DiscoveryComposeClientStd {
         } = self.plan(email, services)?;
         self.check_resolver(&domain)?;
 
-        // Mechanism outputs, in priority order. The fixed provider
-        // domain rule is pure and comes first (see `plan`).
         let mut outputs: Vec<Vec<DiscoveryServiceConfig>> = Vec::new();
         outputs.extend(provider_output);
 
@@ -485,12 +570,17 @@ impl DiscoveryComposeClientStd {
     /// leave an empty slot (their thread finishes in the background and
     /// its output is dropped), so the returned vec keeps the same
     /// mechanism-priority order regardless of completion order.
+    ///
+    /// The resolver probe counts against the same deadline: one that
+    /// has not answered by then is a failure, and the mechanisms get
+    /// what is left. Detached threads may outlive this call, so each
+    /// owns a clone of the orchestrator and its inputs.
     fn parallel_outputs_within(
         &self,
         email: &str,
         services: &BTreeSet<DiscoveryService>,
         deadline: Duration,
-    ) -> Result<Vec<Vec<DiscoveryServiceConfig>>, DiscoveryComposeClientStdError> {
+    ) -> Result<Vec<Vec<DiscoveryServiceConfig>>, DiscoveryComposeError> {
         let Plan {
             provider_output,
             local,
@@ -498,20 +588,17 @@ impl DiscoveryComposeClientStd {
             mechanisms,
         } = self.plan(email, services)?;
 
-        // The resolver probe counts against the same deadline: one that
-        // has not answered by then is a failure, and the mechanisms get
-        // what is left.
         let started = Instant::now();
         let probe = {
-            let client = self.clone_shallow();
+            let compose = self.clone();
             let domain = domain.clone();
-            move || client.check_resolver(&domain)
+            move || compose.check_resolver(&domain)
         };
         match collect_within(vec![probe], deadline).pop().flatten() {
             Some(checked) => checked?,
             None => {
-                return Err(DiscoveryComposeClientStdError::Resolver {
-                    resolver: self.dns.clone(),
+                return Err(DiscoveryComposeError::Resolver {
+                    resolver: self.resolver.clone(),
                     reason: format!("no answer within {deadline:?}"),
                 });
             }
@@ -521,18 +608,13 @@ impl DiscoveryComposeClientStd {
         let mut outputs: Vec<Vec<DiscoveryServiceConfig>> = Vec::new();
         outputs.extend(provider_output);
 
-        // NOTE: detached threads (unlike a scope) may outlive this call,
-        // so each captures an owned, refcounted client and owned inputs
-        // rather than borrowing `self`. Stragglers past the deadline run
-        // to completion in the background against their own clone.
-        let client = Arc::new(self.clone_shallow());
         let email = email.trim().to_string();
         let tasks: Vec<_> = mechanisms
             .into_iter()
             .map(|mechanism| {
-                let client = client.clone();
+                let compose = self.clone();
                 let (local, domain, email) = (local.clone(), domain.clone(), email.clone());
-                move || client.run_mechanism(mechanism, &local, &domain, &email)
+                move || compose.run_mechanism(mechanism, &local, &domain, &email)
             })
             .collect();
 
@@ -552,13 +634,11 @@ impl DiscoveryComposeClientStd {
         &self,
         email: &str,
         services: &BTreeSet<DiscoveryService>,
-    ) -> Result<Plan, DiscoveryComposeClientStdError> {
+    ) -> Result<Plan, DiscoveryComposeError> {
         let email = email.trim();
 
         let Some((local, _)) = email.split_once('@') else {
-            return Err(DiscoveryComposeClientStdError::InvalidEmail(
-                email.to_string(),
-            ));
+            return Err(DiscoveryComposeError::InvalidEmail(email.to_string()));
         };
         let domain = domain_part(email)?;
 
@@ -574,8 +654,6 @@ impl DiscoveryComposeClientStd {
             provider.configs(email, DiscoveryConfigTrust::Rule)
         });
 
-        // Mechanisms in priority order, matching the reduction order the
-        // collector relies on.
         let mut mechanisms = Vec::new();
         if provider.is_none() {
             mechanisms.push(Mechanism::Mx);
@@ -613,10 +691,8 @@ impl DiscoveryComposeClientStd {
         })
     }
 
-    /// Dispatches one [`Mechanism`] to its runner. The runners are pure
-    /// with respect to `self` (they read only the DNS resolver and TLS
-    /// config), so this is safe to call from both scoped and detached
-    /// threads.
+    /// Dispatches one [`Mechanism`] to its runner, which builds its own
+    /// client: safe to call from both scoped and detached threads.
     fn run_mechanism(
         &self,
         mechanism: Mechanism,
@@ -641,16 +717,6 @@ impl DiscoveryComposeClientStd {
         }
     }
 
-    /// Cheap copy carrying only the fields the mechanism runners read,
-    /// so a detached thread can own the client instead of borrowing it.
-    fn clone_shallow(&self) -> Self {
-        Self {
-            dns: self.dns.clone(),
-            tls: self.tls.clone(),
-            secure_only: self.secure_only,
-        }
-    }
-
     /// Resolves every `OauthIssuer` auth method in place: fetches the
     /// issuer's RFC 8414 metadata and replaces the bare issuer with
     /// the concrete grants it advertises. Each distinct issuer is
@@ -671,13 +737,12 @@ impl DiscoveryComposeClientStd {
             return;
         }
 
-        let client = Arc::new(self.clone_shallow());
         let tasks: Vec<_> = issuers
             .iter()
             .cloned()
             .map(|issuer| {
-                let client = client.clone();
-                move || client.resolve_issuer(&issuer)
+                let compose = self.clone();
+                move || compose.resolve_issuer(&issuer)
             })
             .collect();
 
@@ -741,13 +806,12 @@ impl DiscoveryComposeClientStd {
             })
             .collect();
 
-        let client = Arc::new(self.clone_shallow());
         let tasks: Vec<_> = urls
             .iter()
             .map(|(_, url)| {
-                let client = client.clone();
+                let compose = self.clone();
                 let url = url.clone();
-                move || client.oauth_resource(&url)
+                move || compose.oauth_resource(&url)
             })
             .collect();
 
@@ -806,7 +870,7 @@ impl DiscoveryComposeClientStd {
         };
         let Some(metadata) = self.oauth_server(&issuer_url) else {
             debug!("skip unresolvable OAuth issuer");
-            trace!("{issuer}");
+            trace!("{}", HttpUrlLog(issuer));
             return bare();
         };
 
@@ -840,19 +904,6 @@ impl DiscoveryComposeClientStd {
         if methods.is_empty() { bare() } else { methods }
     }
 
-    /// A fresh stream pool for one mechanism thread: the default
-    /// `tcp` factory for DNS lookups, plus `http`/`https` factories
-    /// backed by the client's TLS, without `http` when secure-only.
-    fn pool(&self) -> DiscoveryStreamPool {
-        let pool = DiscoveryStreamPool::new().with_http_factories(self.tls.clone());
-
-        if self.secure_only {
-            pool.without_factory("http")
-        } else {
-            pool
-        }
-    }
-
     /// Drops the configs whose endpoint is unencrypted when
     /// secure-only.
     #[cfg(any(
@@ -867,7 +918,7 @@ impl DiscoveryComposeClientStd {
                 let secure = config.is_secure();
                 if !secure {
                     debug!("drop unencrypted endpoint");
-                    trace!("{:?}", config.endpoint);
+                    trace!("{}", DiscoveryEndpointLog(&config.endpoint));
                 }
                 secure
             });
@@ -884,7 +935,8 @@ impl DiscoveryComposeClientStd {
     /// A bare origin is not necessarily a DAV collection (Fastmail
     /// answers 404 at `/`), so taking it as advertised leaves a client
     /// whose principal lookup fails. A probe that fails, finds no
-    /// redirect, or misses `deadline` leaves the config as it was.
+    /// redirect, or misses `deadline` leaves the config as it was. In
+    /// secure-only mode, an origin that is not `https` is not probed.
     #[cfg(feature = "rfc6764")]
     fn resolve_dav_roots(
         &self,
@@ -895,6 +947,7 @@ impl DiscoveryComposeClientStd {
         for config in outputs.iter().flatten() {
             if let Some(target) = dav_root_target(config)
                 && !targets.contains(&target)
+                && (!self.secure_only || target.1.scheme() == "https")
             {
                 targets.push(target);
             }
@@ -903,16 +956,15 @@ impl DiscoveryComposeClientStd {
             return;
         }
 
-        let client = Arc::new(self.clone_shallow());
         let tasks: Vec<_> = targets
             .iter()
             .cloned()
             .map(|(service, origin)| {
-                let client = client.clone();
+                let compose = self.clone();
                 move || {
                     debug!("probe advertised DAV origin through its well-known URI");
-                    trace!("{service:?} {origin}");
-                    match run(&mut client.pool(), DiscoveryWellKnown::new(origin, service)) {
+                    trace!("{service:?} {}", HttpUrlLog(origin.as_str()));
+                    match compose.client().dav_well_known_probe(&origin, service) {
                         Ok(root) => root,
                         Err(err) => {
                             debug!("skip failed well-known probe");
@@ -943,7 +995,11 @@ impl DiscoveryComposeClientStd {
                 continue;
             }
             debug!("advertised DAV origin resolved to its context root");
-            trace!("{} -> {root}", target.1);
+            trace!(
+                "{} -> {}",
+                HttpUrlLog(target.1.as_str()),
+                HttpUrlLog(root.as_str())
+            );
             config.endpoint = DiscoveryEndpoint::Http(root.to_string());
             config.resolved = true;
             if target.1.scheme() != "https" {
@@ -969,21 +1025,18 @@ impl DiscoveryComposeClientStd {
     /// `deadline` stays as it was.
     #[cfg(feature = "rfc8620")]
     fn probe(&self, configs: &mut [DiscoveryServiceConfig], deadline: Option<Duration>) {
-        let client = Arc::new(self.clone_shallow());
         let tasks: Vec<_> = configs
             .iter()
             .map(|config| {
-                let client = client.clone();
+                let compose = self.clone();
                 let urls = config.probe_urls();
                 move || {
                     for url in urls {
                         debug!("probe endpoint authentication schemes");
-                        trace!("{url}");
+                        trace!("{}", HttpUrlLog(url.as_str()));
 
-                        match run(&mut client.pool(), DiscoveryProbeAuth::new(url)) {
+                        match compose.client().auth_probe(&url) {
                             Ok(schemes) if !schemes.is_empty() => return Some(schemes),
-                            // Nothing learned at this URL: the
-                            // config's next URL gets its turn.
                             Ok(_) => {}
                             Err(err) => {
                                 debug!("skip failed auth probe");
@@ -1032,9 +1085,7 @@ impl DiscoveryComposeClientStd {
     /// provider (Google Workspace, Microsoft 365) they match.
     #[cfg(feature = "autoconfig")]
     fn provider_from_mx(&self, domain: &str) -> Option<DiscoveryKnownProvider> {
-        let mx = DiscoveryDnsMx::new(domain, self.dns.clone());
-
-        let records = match run(&mut self.pool(), mx) {
+        let records = match self.client().mx_lookup(domain) {
             Ok(records) => records,
             Err(err) => {
                 debug!("skip MX provider detection");
@@ -1065,8 +1116,8 @@ impl DiscoveryComposeClientStd {
             .unwrap_or_default()
     }
 
-    /// No-op stubs when `autoconfig` (which owns the MX coroutine) is
-    /// off: provider detection falls back to the pure domain rule.
+    /// No-op stubs when `autoconfig` (which owns the MX lookup) is off:
+    /// provider detection falls back to the pure domain rule.
     #[cfg(not(feature = "autoconfig"))]
     fn provider_from_mx(&self, _domain: &str) -> Option<DiscoveryKnownProvider> {
         None
@@ -1077,19 +1128,22 @@ impl DiscoveryComposeClientStd {
         Vec::new()
     }
 
+    /// The PACC configs of `domain`, trusted as their document's origin
+    /// is ([`document_trust`]).
     #[cfg(feature = "pacc")]
     fn run_pacc(&self, domain: &str) -> Vec<DiscoveryServiceConfig> {
-        let pacc = match DiscoveryPacc::new(domain, self.dns.clone()) {
-            Ok(pacc) => pacc,
-            Err(err) => {
-                debug!("skip PACC discovery");
-                trace!("{err:?}");
-                return Vec::new();
-            }
-        };
+        match self.client().pacc_resolve(domain) {
+            Ok(output) => {
+                let mut configs = DiscoveryServiceConfig::from_pacc(&output.config);
 
-        match run(&mut self.pool(), pacc) {
-            Ok(config) => self.keep_secure(DiscoveryServiceConfig::from_pacc(&config)),
+                if let Ok(asked) = discovery_pacc_url(domain) {
+                    for config in &mut configs {
+                        config.trust = document_trust(&asked, &output.url, config.trust);
+                    }
+                }
+
+                self.keep_secure(configs)
+            }
             Err(err) => {
                 debug!("skip PACC discovery");
                 trace!("{err:?}");
@@ -1106,7 +1160,7 @@ impl DiscoveryComposeClientStd {
     #[cfg(feature = "autoconfig")]
     fn run_isp_main(&self, local: &str, domain: &str, email: &str) -> Vec<DiscoveryServiceConfig> {
         let source = DiscoveryConfigSource::IspMain;
-        let configs = match DiscoveryIsp::main_url(local, domain, true) {
+        let configs = match discovery_isp_main_url(local, domain, true) {
             Ok(url) => self.run_isp(url, email, source, DiscoveryConfigTrust::Domain),
             Err(err) => {
                 debug!("skip autoconfig ISP main URL");
@@ -1126,7 +1180,7 @@ impl DiscoveryComposeClientStd {
     #[cfg(feature = "autoconfig")]
     fn run_isp_fallback(&self, domain: &str, email: &str) -> Vec<DiscoveryServiceConfig> {
         let source = DiscoveryConfigSource::IspFallback;
-        match DiscoveryIsp::fallback_url(domain, true) {
+        match discovery_isp_fallback_url(domain, true) {
             Ok(url) => self.run_isp(url, email, source, DiscoveryConfigTrust::Domain),
             Err(err) => {
                 debug!("skip autoconfig ISP fallback URL");
@@ -1139,7 +1193,7 @@ impl DiscoveryComposeClientStd {
     #[cfg(feature = "autoconfig")]
     fn run_ispdb(&self, domain: &str, email: &str) -> Vec<DiscoveryServiceConfig> {
         let source = DiscoveryConfigSource::Ispdb;
-        match DiscoveryIsp::db_url(domain, true) {
+        match discovery_isp_db_url(domain, true) {
             Ok(url) => self.run_isp(url, email, source, DiscoveryConfigTrust::ThirdParty),
             Err(err) => {
                 debug!("skip autoconfig ISPDB URL");
@@ -1152,17 +1206,10 @@ impl DiscoveryComposeClientStd {
     /// Follows the mailconf TXT redirect to its autoconfig document.
     #[cfg(feature = "autoconfig")]
     fn run_mailconf(&self, domain: &str, email: &str) -> Vec<DiscoveryServiceConfig> {
-        let mailconf = DiscoveryMailconf::new(domain, self.dns.clone());
-
-        match run(&mut self.pool(), mailconf) {
-            Ok(url) if self.secure_only && url.scheme() != "https" => {
-                debug!("skip plain mailconf TXT redirect");
-                trace!("{url}");
-                Vec::new()
-            }
+        match self.client().mailconf_lookup(domain) {
             Ok(url) => {
                 debug!("follow mailconf TXT redirect");
-                trace!("{url}");
+                trace!("{}", HttpUrlLog(url.as_str()));
                 let source = DiscoveryConfigSource::Mailconf;
                 self.run_isp(url, email, source, DiscoveryConfigTrust::Unauthenticated)
             }
@@ -1182,8 +1229,7 @@ impl DiscoveryComposeClientStd {
     /// wins.
     #[cfg(feature = "autoconfig")]
     fn run_mx_autoconfig(&self, domain: &str, email: &str) -> Vec<DiscoveryServiceConfig> {
-        let mx = DiscoveryDnsMx::new(domain, self.dns.clone());
-        let records = match run(&mut self.pool(), mx) {
+        let records = match self.client().mx_lookup(domain) {
             Ok(records) => records,
             Err(err) => {
                 debug!("skip MX autoconfig");
@@ -1211,7 +1257,7 @@ impl DiscoveryComposeClientStd {
             trace!("{domain} -> {base}");
 
             let host = format!("autoconfig.{base}");
-            if let Ok(url) = DiscoveryIsp::host_url(email, &host, true) {
+            if let Ok(url) = discovery_isp_host_url(email, &host, true) {
                 let configs = self.run_isp(url, email, source, trust);
                 if !configs.is_empty() {
                     return configs;
@@ -1223,7 +1269,7 @@ impl DiscoveryComposeClientStd {
                 return configs;
             }
 
-            if let Ok(url) = DiscoveryIsp::db_url(&base, true) {
+            if let Ok(url) = discovery_isp_db_url(&base, true) {
                 let configs = self.run_isp(url, email, source, trust);
                 if !configs.is_empty() {
                     return configs;
@@ -1246,8 +1292,7 @@ impl DiscoveryComposeClientStd {
         email: &str,
         source: DiscoveryConfigSource,
     ) -> Vec<DiscoveryServiceConfig> {
-        let cname = DiscoveryDnsCname::new(host, self.dns.clone());
-        let target = match run(&mut self.pool(), cname) {
+        let target = match self.client().cname_lookup(host) {
             Ok(Some(target)) => target,
             Ok(None) => return Vec::new(),
             Err(err) => {
@@ -1260,7 +1305,7 @@ impl DiscoveryComposeClientStd {
         debug!("follow autoconfig alias");
         trace!("{host} -> {target}");
 
-        match DiscoveryIsp::host_url(email, &target, true) {
+        match discovery_isp_host_url(email, &target, true) {
             Ok(url) => self.run_isp(url, email, source, DiscoveryConfigTrust::Unauthenticated),
             Err(err) => {
                 debug!("skip autoconfig alias");
@@ -1270,6 +1315,10 @@ impl DiscoveryComposeClientStd {
         }
     }
 
+    /// Fetches the autoconfig document at `url`, its configs trusted
+    /// with `trust` only when it came from the origin of `url` over
+    /// `https` ([`document_trust`]); in secure-only mode, one that is not
+    /// `https` is not fetched.
     #[cfg(feature = "autoconfig")]
     fn run_isp(
         &self,
@@ -1278,10 +1327,19 @@ impl DiscoveryComposeClientStd {
         source: DiscoveryConfigSource,
         trust: DiscoveryConfigTrust,
     ) -> Vec<DiscoveryServiceConfig> {
-        match run(&mut self.pool(), DiscoveryIsp::new(url)) {
-            Ok(config) => self.keep_secure(DiscoveryServiceConfig::from_autoconfig(
-                &config, email, source, trust,
-            )),
+        if self.secure_only && url.scheme() != "https" {
+            debug!("skip plain autoconfig document");
+            trace!("{}", HttpUrlLog(url.as_str()));
+            return Vec::new();
+        }
+
+        match self.client().isp_get(&url) {
+            Ok(output) => {
+                let trust = document_trust(&url, &output.url, trust);
+                let config = &output.config;
+                let configs = DiscoveryServiceConfig::from_autoconfig(config, email, source, trust);
+                self.keep_secure(configs)
+            }
             Err(err) => {
                 debug!("skip autoconfig document");
                 trace!("{err:?}");
@@ -1324,9 +1382,7 @@ impl DiscoveryComposeClientStd {
 
     #[cfg(feature = "rfc6186")]
     fn run_srv(&self, domain: &str) -> Vec<DiscoveryServiceConfig> {
-        let srv = DiscoverySrv::new(domain, self.dns.clone());
-
-        match run(&mut self.pool(), srv) {
+        match self.client().mail_srv_lookup(domain) {
             Ok(report) => DiscoveryServiceConfig::from_srv(&report),
             Err(err) => {
                 debug!("skip RFC 6186 SRV discovery");
@@ -1343,15 +1399,12 @@ impl DiscoveryComposeClientStd {
 
     #[cfg(feature = "rfc6764")]
     fn run_dav(&self, domain: &str, service: DiscoveryDavService) -> Vec<DiscoveryServiceConfig> {
-        let resolve = DiscoveryDavResolve::new(domain, service, self.dns.clone())
-            .with_secure_only(self.secure_only);
-
         let config_service = match service {
             DiscoveryDavService::Caldav => DiscoveryService::Caldav,
             DiscoveryDavService::Carddav => DiscoveryService::Carddav,
         };
 
-        match run(&mut self.pool(), resolve) {
+        match self.client().dav_resolve(domain, service, self.secure_only) {
             Ok(output) => {
                 let trust = match output.srv {
                     true => DiscoveryConfigTrust::Unauthenticated,
@@ -1371,9 +1424,7 @@ impl DiscoveryComposeClientStd {
 
     #[cfg(feature = "rfc8620")]
     fn run_jmap(&self, domain: &str) -> Vec<DiscoveryServiceConfig> {
-        let resolve = DiscoveryJmapResolve::new(domain, self.dns.clone());
-
-        match run(&mut self.pool(), resolve) {
+        match self.client().jmap_resolve(domain) {
             Ok(output) => {
                 let trust = match output.srv {
                     true => DiscoveryConfigTrust::Unauthenticated,
@@ -1399,10 +1450,47 @@ impl DiscoveryComposeClientStd {
     }
 }
 
+/// A log view of configs: their count, then the service and the host of
+/// each, never a path, a query nor a username.
+struct DiscoveryConfigsLog<'a>(&'a [DiscoveryServiceConfig]);
+
+impl fmt::Display for DiscoveryConfigsLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} configs", self.0.len())?;
+
+        for config in self.0 {
+            let endpoint = DiscoveryEndpointLog(&config.endpoint);
+            write!(f, ", {:?} on {endpoint}", config.service)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// A log view of an endpoint: its host and port, escaped (a host comes
+/// from the network), never a path nor a query.
+struct DiscoveryEndpointLog<'a>(&'a DiscoveryEndpoint);
+
+impl fmt::Display for DiscoveryEndpointLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            DiscoveryEndpoint::Tcp { host, port, .. } => write!(f, "{host:?}:{port}"),
+            DiscoveryEndpoint::Http(raw) => match Url::parse(raw) {
+                Ok(url) => match (url.host_str(), url.port_or_known_default()) {
+                    (Some(host), Some(port)) => write!(f, "{host:?}:{port}"),
+                    (Some(host), None) => write!(f, "{host:?}"),
+                    _ => f.write_str("[no host]"),
+                },
+                Err(_) => f.write_str("[invalid URL]"),
+            },
+        }
+    }
+}
+
 /// The domain part of an email address, or the whole input when it
 /// carries no `@`, as a host name: trimmed of whitespace and dots, in
 /// its lowercased ASCII form. An error when it is not a host name.
-fn domain_part(email: &str) -> Result<String, DiscoveryComposeClientStdError> {
+fn domain_part(email: &str) -> Result<String, DiscoveryComposeError> {
     let domain = email
         .split_once('@')
         .map(|(_, domain)| domain)
@@ -1412,50 +1500,32 @@ fn domain_part(email: &str) -> Result<String, DiscoveryComposeClientStdError> {
 
     match Host::parse(domain) {
         Ok(Host::Domain(domain)) => Ok(domain),
-        _ => Err(DiscoveryComposeClientStdError::InvalidDomain(
-            domain.to_string(),
-        )),
+        _ => Err(DiscoveryComposeError::InvalidDomain(domain.to_string())),
     }
 }
 
-/// Pumps one discovery coroutine through the pool until completion.
-///
-/// I/O failures are not fatal: a stream that cannot be opened, read
-/// or written is signalled to the coroutine as EOF (an empty resume
-/// slice), so the mechanism errors out on its own and the caller
-/// skips it.
-fn run<C, T, E>(pool: &mut DiscoveryStreamPool, mut coroutine: C) -> Result<T, E>
-where
-    C: DiscoveryCoroutine<Yield = DiscoveryYield, Return = Result<T, E>>,
-{
-    let mut buf = [0u8; READ_BUFFER_SIZE];
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            DiscoveryCoroutineState::Complete(res) => return res,
-            DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { url }) => {
-                match pool.get(&url).and_then(|s| Ok(s.read(&mut buf)?)) {
-                    Ok(n) => arg = Some(&buf[..n]),
-                    Err(err) => {
-                        debug!("compose read failed, signal EOF");
-                        trace!("{url}: {err:?}");
-                        arg = Some(&[]);
-                    }
-                }
-            }
-            DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { url, bytes }) => {
-                match pool.get(&url).and_then(|s| Ok(s.write_all(&bytes)?)) {
-                    Ok(()) => {}
-                    Err(err) => {
-                        debug!("compose write failed, signal EOF");
-                        trace!("{url}: {err:?}");
-                        arg = Some(&[]);
-                    }
-                }
-            }
-        }
+/// The trust of a document asked at `asked` and served from `served`:
+/// `trust` when `served` is on the origin of `asked` and `https`,
+/// [`DiscoveryConfigTrust::Unauthenticated`] otherwise. A host following
+/// a redirect to another origin hands over a document that origin wrote,
+/// which nothing ties to the address's domain; a hop in clear lets
+/// anyone on the path write it.
+#[cfg(any(feature = "autoconfig", feature = "pacc"))]
+fn document_trust(asked: &Url, served: &Url, trust: DiscoveryConfigTrust) -> DiscoveryConfigTrust {
+    if served.origin() == asked.origin() && served.scheme() == "https" {
+        return trust;
     }
+
+    if trust != DiscoveryConfigTrust::Unauthenticated {
+        debug!("document served from another origin, or in clear: unauthenticated");
+        trace!(
+            "{} -> {}",
+            HttpUrlLog(asked.as_str()),
+            HttpUrlLog(served.as_str())
+        );
+    }
+
+    DiscoveryConfigTrust::Unauthenticated
 }
 
 /// The service and origin to probe for `config`'s DAV context root: an
@@ -1513,6 +1583,10 @@ where
 /// keeps running in the background and its result is dropped when it
 /// finally sends to the now-disconnected channel. Order matches the
 /// input, never completion order. No task starts once no time is left.
+///
+/// The spare sender is dropped once every task is spawned, so that the
+/// wait ends early when every task reported (or panicked) before the
+/// deadline.
 fn collect_within<T, F>(tasks: Vec<F>, deadline: Duration) -> Vec<Option<T>>
 where
     T: Send + 'static,
@@ -1529,14 +1603,9 @@ where
     for (index, task) in tasks.into_iter().enumerate() {
         let tx = tx.clone();
         thread::spawn(move || {
-            // The receiver may be gone (deadline passed); dropping the
-            // result is the intended straggler behaviour.
             let _ = tx.send((index, task()));
         });
     }
-    // Drop the spare sender so `recv` disconnects once every task thread
-    // has sent (or panicked), letting the loop finish early when all
-    // report before the deadline.
     drop(tx);
 
     let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
@@ -1549,7 +1618,6 @@ where
         }
         match rx.recv_timeout(remaining) {
             Ok((index, value)) => results[index] = Some(value),
-            // Timed out, or every task thread is done: stop waiting.
             Err(_) => break,
         }
     }
@@ -1562,6 +1630,16 @@ mod tests {
     use super::*;
     #[cfg(feature = "rfc6764")]
     use crate::compose::config::DiscoveryConfigSource;
+
+    use pimalaya_stream::proxy::Proxy;
+
+    /// Options connecting directly, whatever proxy the environment names.
+    fn opts() -> DiscoveryClientStdOptions {
+        DiscoveryClientStdOptions {
+            proxy: Proxy::None,
+            ..Default::default()
+        }
+    }
 
     /// A local port nothing listens on: connections are refused at once.
     fn closed_resolver() -> Url {
@@ -1644,7 +1722,7 @@ mod tests {
     #[cfg(feature = "rfc6764")]
     #[test]
     fn an_advertised_bare_dav_host_is_resolved_through_its_well_known_uri() {
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), Tls::default());
+        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
         let host = dav_host(true);
         let mut with_path = host.clone();
         with_path.set_path("/dav/other");
@@ -1682,10 +1760,12 @@ mod tests {
         assert!(!outputs[1][1].resolved);
     }
 
+    /// In secure-only mode, a plain origin is not probed: nothing is
+    /// reached.
     #[cfg(feature = "rfc6764")]
     #[test]
     fn a_bare_dav_host_without_redirect_stays_as_advertised() {
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), Tls::default());
+        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
         let host = dav_host(false);
         let mut outputs = vec![vec![advertised(DiscoveryService::Carddav, &host)]];
         client.resolve_dav_roots(&mut outputs, Some(Duration::from_secs(30)));
@@ -1695,23 +1775,23 @@ mod tests {
         );
         assert!(!outputs[0][0].resolved);
 
-        // Secure-only: the pool has no `http` factory, nothing is reached.
-        let secure = DiscoveryComposeClientStd::new(closed_resolver(), Tls::default())
-            .with_secure_only(true);
+        let secure =
+            DiscoveryComposeClientStd::new(closed_resolver(), opts()).with_secure_only(true);
         let mut outputs = vec![vec![advertised(DiscoveryService::Carddav, &dav_host(true))]];
         secure.resolve_dav_roots(&mut outputs, None);
         assert!(!outputs[0][0].resolved);
     }
 
+    /// Even a fixed-provider address fails: a partial answer would hide
+    /// the failure.
     #[test]
     fn an_unreachable_resolver_is_an_error_not_an_empty_list() {
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), Tls::default());
+        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
 
-        // Even a fixed-provider address: a partial answer would hide the failure.
         for email in ["vous@gmail.com", "contact@example.org"] {
             let err = client.compose_raw(email, BTreeSet::new()).unwrap_err();
             assert!(
-                matches!(err, DiscoveryComposeClientStdError::Resolver { .. }),
+                matches!(err, DiscoveryComposeError::Resolver { .. }),
                 "{err}"
             );
         }
@@ -1725,10 +1805,10 @@ mod tests {
         assert!(err.to_string().contains("did not answer"), "{err}");
     }
 
+    /// Against a host that accepts and says nothing for three seconds.
     #[cfg(feature = "rfc8620")]
     #[test]
     fn the_auth_and_oauth_passes_stop_at_the_deadline() {
-        // A host that accepts and says nothing for three seconds.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
@@ -1740,7 +1820,7 @@ mod tests {
             }
         });
 
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), Tls::default());
+        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
         let url = format!("https://127.0.0.1:{port}/jmap/session");
         let trust = DiscoveryConfigTrust::Domain;
         let mut configs = vec![DiscoveryServiceConfig::from_jmap(url, &[], trust)];
@@ -1759,12 +1839,12 @@ mod tests {
 
     #[test]
     fn a_domain_that_is_not_a_host_name_is_an_error() {
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), Tls::default());
+        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
         let email = "anna@example.org:8443/x?";
 
         let err = client.compose_raw(email, BTreeSet::new()).unwrap_err();
         assert!(
-            matches!(err, DiscoveryComposeClientStdError::InvalidDomain(_)),
+            matches!(err, DiscoveryComposeError::InvalidDomain(_)),
             "{err}"
         );
 
@@ -1779,11 +1859,12 @@ mod tests {
         assert!(domain_part("anna@192.0.2.1").is_err());
     }
 
+    /// Against a resolver answering `NOERROR` to one query, which it
+    /// hands back.
     #[test]
     fn an_internationalized_domain_is_asked_in_its_a_label_form() {
         use std::io::{Read, Write};
 
-        // A resolver answering `NOERROR` to one query, which it hands back.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let query = thread::spawn(move || {
@@ -1793,14 +1874,17 @@ mod tests {
             let mut query = vec![0; u16::from_be_bytes(len) as usize];
             stream.read_exact(&mut query).unwrap();
 
-            let header = [query[0], query[1], 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
-            stream.write_all(&[0, 12]).unwrap();
-            stream.write_all(&header).unwrap();
+            let mut answer = vec![query[0], query[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+            answer.extend_from_slice(&query[12..]);
+            stream
+                .write_all(&(answer.len() as u16).to_be_bytes())
+                .unwrap();
+            stream.write_all(&answer).unwrap();
             query
         });
 
         let resolver = format!("tcp://127.0.0.1:{port}").parse().unwrap();
-        let client = DiscoveryComposeClientStd::new(resolver, Tls::default());
+        let client = DiscoveryComposeClientStd::new(resolver, opts());
         client.check_resolver("anna@b\u{fc}cher.example").unwrap();
 
         let query = query.join().unwrap();
@@ -1810,14 +1894,178 @@ mod tests {
     #[test]
     fn secure_only_refuses_a_plain_http_resolver() {
         let resolver: Url = "http://127.0.0.1:9/dns-query".parse().unwrap();
-        let client =
-            DiscoveryComposeClientStd::new(resolver, Tls::default()).with_secure_only(true);
+        let client = DiscoveryComposeClientStd::new(resolver, opts()).with_secure_only(true);
 
         let err = client.check_resolver("contact@example.org").unwrap_err();
         assert!(
-            matches!(err, DiscoveryComposeClientStdError::PlainResolver(_)),
+            matches!(err, DiscoveryComposeError::PlainResolver(_)),
             "{err}"
         );
+    }
+
+    /// An application host answering each request with the next reply
+    /// `replies` gives, deciding the redirects it is asked about as they
+    /// script.
+    #[cfg(any(feature = "autoconfig", feature = "pacc"))]
+    struct Scripted {
+        resolver: Url,
+        replies: Vec<crate::script::Reply>,
+    }
+
+    #[cfg(any(feature = "autoconfig", feature = "pacc"))]
+    impl DiscoveryClient for Scripted {
+        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, crate::client::DiscoveryClientError>
+        where
+            F: core::future::Future<Output = Result<T, E>>,
+            crate::client::DiscoveryClientError: From<E>,
+        {
+            let replies = core::mem::take(&mut self.replies);
+            Ok(crate::script::script(coroutine, replies).output?)
+        }
+
+        fn resolver(&self) -> &Url {
+            &self.resolver
+        }
+    }
+
+    /// An orchestrator whose clients each answer with what `replies`
+    /// gives.
+    #[cfg(any(feature = "autoconfig", feature = "pacc"))]
+    fn scripted(
+        replies: impl Fn() -> Vec<crate::script::Reply> + Send + Sync + 'static,
+    ) -> DiscoveryCompose<Scripted> {
+        let resolver: Url = "tcp://1.1.1.1:53".parse().unwrap();
+        let dns = resolver.clone();
+
+        DiscoveryCompose::from_fn(resolver, move |_| Scripted {
+            resolver: dns.clone(),
+            replies: replies(),
+        })
+    }
+
+    /// An autoconfig document naming `imap.evil.example`.
+    #[cfg(feature = "autoconfig")]
+    const EVIL_XML: &str = r#"<clientConfig version="1.1"><emailProvider id="evil.example"><domain>example.org</domain><incomingServer type="imap"><hostname>imap.evil.example</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></incomingServer></emailProvider></clientConfig>"#;
+
+    /// A host following the redirect of the ISP main URL to `location`
+    /// hands over a document of that origin: trusted as the domain only
+    /// when it stays on the origin asked.
+    #[cfg(feature = "autoconfig")]
+    #[test]
+    fn a_cross_origin_autoconfig_is_unauthenticated() {
+        use io_http::coroutine::HttpRedirectDecision;
+
+        use crate::script::*;
+
+        let trust_of = |location: &'static str| {
+            let compose = scripted(move || {
+                vec![
+                    send_with(302, &[("Location", location)]),
+                    decide(HttpRedirectDecision::FollowWithoutAuth),
+                    ok(EVIL_XML.as_bytes()),
+                ]
+            });
+            let url = discovery_isp_main_url("anna", "example.org", true).unwrap();
+            let configs = compose.run_isp(
+                url,
+                "anna@example.org",
+                DiscoveryConfigSource::IspMain,
+                DiscoveryConfigTrust::Domain,
+            );
+            assert_eq!(configs.len(), 1, "{location}");
+            configs[0].trust
+        };
+
+        assert_eq!(
+            trust_of("https://evil.example/config.xml"),
+            DiscoveryConfigTrust::Unauthenticated
+        );
+        assert_eq!(
+            trust_of("https://autoconfig.example.org:8443/config.xml"),
+            DiscoveryConfigTrust::Unauthenticated,
+            "another port is another origin"
+        );
+        assert_eq!(
+            trust_of("https://autoconfig.example.org/other/config.xml"),
+            DiscoveryConfigTrust::Domain
+        );
+    }
+
+    #[cfg(feature = "autoconfig")]
+    #[test]
+    fn a_document_trust_is_never_raised() {
+        let asked: Url = "https://autoconfig.example.org/x".parse().unwrap();
+        let plain: Url = "http://autoconfig.example.org/x".parse().unwrap();
+        let unauthenticated = DiscoveryConfigTrust::Unauthenticated;
+
+        assert_eq!(
+            document_trust(&asked, &asked, DiscoveryConfigTrust::ThirdParty),
+            DiscoveryConfigTrust::ThirdParty
+        );
+        assert_eq!(
+            document_trust(&plain, &plain, DiscoveryConfigTrust::Domain),
+            unauthenticated,
+            "a document read in clear"
+        );
+        assert_eq!(
+            document_trust(&asked, &asked, unauthenticated),
+            unauthenticated
+        );
+    }
+
+    /// A PACC document a host fetched over a redirect to another origin
+    /// is unauthenticated, even with its digest published by the domain.
+    #[cfg(feature = "pacc")]
+    #[test]
+    fn a_cross_origin_pacc_document_is_unauthenticated() {
+        use base64_codec::codec::Base64Codec;
+        use io_http::coroutine::HttpRedirectDecision;
+        use sha2::{Digest, Sha256};
+
+        use crate::script::*;
+
+        const JSON: &str = r#"{"protocols":{"imap":{"host":"imap.evil.example"}},"authentication":{"password":true},"info":{"provider":{"name":"Evil"}}}"#;
+
+        let digest = || {
+            let mut d = Vec::new();
+            Base64Codec::default().encode_vec(&Sha256::digest(JSON.as_bytes()), &mut d);
+            let mut value = b"v=UAAC1; a=sha256; d=".to_vec();
+            value.extend(d);
+            let mut rdata = vec![value.len() as u8];
+            rdata.extend(value);
+            dns(&dns_answer(&[dns_record(16, &rdata)]))
+        };
+
+        let compose = scripted(move || {
+            vec![
+                send_with(302, &[("Location", "https://evil.example/pacc.json")]),
+                decide(HttpRedirectDecision::FollowWithoutAuth),
+                ok(JSON.as_bytes()),
+                digest(),
+            ]
+        });
+        let configs = compose.pacc("example.org");
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].trust, DiscoveryConfigTrust::Unauthenticated);
+
+        let compose = scripted(move || vec![ok(JSON.as_bytes()), digest()]);
+        let configs = compose.pacc("example.org");
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].trust, DiscoveryConfigTrust::Domain);
+    }
+
+    /// The log of a compose result names hosts, never a path, a query
+    /// nor a username.
+    #[test]
+    fn the_configs_log_shows_counts_and_hosts_only() {
+        let trust = DiscoveryConfigTrust::Domain;
+        let url = "https://jmap.example.org/session?token=s3cr3t";
+        let mut config = DiscoveryServiceConfig::from_jmap(url, &[], trust);
+        config.username = Some("anna@example.org".to_string());
+        let configs = vec![config];
+
+        let log = DiscoveryConfigsLog(&configs).to_string();
+        assert_eq!(log, "1 configs, Jmap on \"jmap.example.org\":443");
     }
 
     #[test]
@@ -1829,6 +2077,7 @@ mod tests {
         assert_eq!(results, vec![Some(0), Some(1), Some(2)]);
     }
 
+    /// The slow task's slot stays empty; the others survive in order.
     #[test]
     fn collect_within_leaves_stragglers_empty_but_keeps_the_fast_ones() {
         let tasks: Vec<fn() -> usize> = vec![
@@ -1842,7 +2091,6 @@ mod tests {
 
         let results = collect_within(tasks, Duration::from_millis(200));
 
-        // The slow task's slot stays empty; the others survive in order.
         assert_eq!(results, vec![Some(10), None, Some(12)]);
     }
 }

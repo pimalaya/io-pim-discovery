@@ -1,36 +1,35 @@
-//! # Combined RFC 6186 SRV discovery coroutine
+//! # Combined RFC 6186 SRV lookup
 //!
-//! [`DiscoverySrv`] runs the four RFC 6186 / RFC 8314 SRV queries
-//! (`_imap._tcp.<domain>`, `_imaps._tcp.<domain>`,
-//! `_submission._tcp.<domain>`, `_submissions._tcp.<domain>`) in
-//! series, picks the best record per service (lowest priority, highest
-//! weight on ties; already sorted by [`DiscoveryDnsSrv`]), and yields a
-//! single [`DiscoverySrvReport`] when all four steps have completed.
+//! [`discovery_mail_srv_lookup`] runs the four RFC 6186 / RFC 8314 SRV
+//! lookups (`_imap._tcp.<domain>`, `_imaps._tcp.<domain>`,
+//! `_submission._tcp.<domain>`, `_submissions._tcp.<domain>`) in series
+//! over one connection to the resolver, picks the best record per
+//! service (lowest priority, highest weight on ties; already sorted by
+//! [`discovery_dns_srv_lookup`]), and returns a single
+//! [`DiscoverySrvReport`].
 //!
-//! A per-service DNS failure (`InvalidQname`, `QueryTooLarge`,
-//! `InvalidResponse`) terminates the whole coroutine with
+//! A per-service DNS failure terminates the whole lookup with
 //! [`DiscoverySrvError`]; empty SRV answers do not, the matching slot
 //! is simply left as `None` in the report.
+//!
+//! [`discovery_dns_srv_lookup`]: crate::rfc6186::srv::discovery_dns_srv_lookup
 
-use core::mem;
+use alloc::{format, string::ToString};
 
-use alloc::{
-    format,
-    string::{String, ToString},
-};
-
+use io_free::io::Io;
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
+    coroutine::DiscoveryDnsIo,
     rfc6186::{
         service::{DiscoverySrvReport, DiscoverySrvService},
-        srv::{DiscoveryDnsSrv, DiscoveryDnsSrvError, SrvRecord},
+        srv::{DiscoveryDnsSrvError, SrvRecord, srv_lookup},
     },
+    shared::dns::DiscoveryDns,
 };
 
-/// Errors emitted by [`DiscoverySrv`].
+/// Errors emitted by [`discovery_mail_srv_lookup`].
 #[derive(Debug, Error)]
 pub enum DiscoverySrvError {
     /// The `_imap._tcp` SRV lookup failed with a DNS-level error.
@@ -47,120 +46,48 @@ pub enum DiscoverySrvError {
     Submissions(#[source] DiscoveryDnsSrvError),
 }
 
-#[derive(Default)]
-enum State {
-    Imap(DiscoveryDnsSrv),
-    Imaps(DiscoveryDnsSrv),
-    Submission(DiscoveryDnsSrv),
-    Submissions(DiscoveryDnsSrv),
-    #[default]
-    Done,
+/// Runs the four RFC 6186 / RFC 8314 SRV lookups on `domain` against
+/// `resolver` (a `tcp://host:port` resolver or an RFC 8484 one) and
+/// assembles their best records into a [`DiscoverySrvReport`].
+pub async fn discovery_mail_srv_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<DiscoverySrvReport, DiscoverySrvError> {
+    let domain = domain.trim_matches('.');
+    let mut dns = DiscoveryDns::new(resolver);
+    let report = mail_srv_lookup(io, &mut dns, domain).await;
+    dns.close(io).await;
+    report
 }
 
-/// I/O-free combined coroutine that runs the four RFC 6186 / RFC 8314
-/// SRV queries and assembles their best records into a
-/// [`DiscoverySrvReport`].
-pub struct DiscoverySrv {
-    state: State,
-    domain: String,
-    resolver: Url,
-    report: DiscoverySrvReport,
+async fn mail_srv_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    dns: &mut DiscoveryDns<'_>,
+    domain: &str,
+) -> Result<DiscoverySrvReport, DiscoverySrvError> {
+    let imap = srv_lookup(io, dns, &format!("_imap._tcp.{domain}")).await;
+    let imap = imap.map_err(DiscoverySrvError::Imap)?;
+
+    let imaps = srv_lookup(io, dns, &format!("_imaps._tcp.{domain}")).await;
+    let imaps = imaps.map_err(DiscoverySrvError::Imaps)?;
+
+    let submission = srv_lookup(io, dns, &format!("_submission._tcp.{domain}")).await;
+    let submission = submission.map_err(DiscoverySrvError::Submission)?;
+
+    let submissions = srv_lookup(io, dns, &format!("_submissions._tcp.{domain}")).await;
+    let submissions = submissions.map_err(DiscoverySrvError::Submissions)?;
+
+    Ok(DiscoverySrvReport {
+        imap: imap.into_iter().next().map(into_service),
+        imaps: imaps.into_iter().next().map(into_service),
+        submission: submission.into_iter().next().map(into_service),
+        submissions: submissions.into_iter().next().map(into_service),
+    })
 }
 
-impl DiscoverySrv {
-    /// Builds the orchestrator. `resolver` must be a `tcp://host:port`
-    /// URL pointing at a DNS-over-TCP resolver; it is yielded back on
-    /// every `WantsRead` / `WantsWrite` so the runtime can route the
-    /// bytes to the correct stream.
-    pub fn new(domain: impl AsRef<str>, resolver: Url) -> Self {
-        let domain = domain.as_ref().trim_matches('.').to_string();
-        let imap = DiscoveryDnsSrv::new(format!("_imap._tcp.{domain}"), resolver.clone());
-
-        Self {
-            state: State::Imap(imap),
-            domain,
-            resolver,
-            report: DiscoverySrvReport::default(),
-        }
-    }
-}
-
-impl DiscoveryCoroutine for DiscoverySrv {
-    type Yield = DiscoveryYield;
-    type Return = Result<DiscoverySrvReport, DiscoverySrvError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match mem::take(&mut self.state) {
-            State::Imap(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.imap = records.into_iter().next().map(into_service);
-                    self.state = State::Imaps(DiscoveryDnsSrv::new(
-                        format!("_imaps._tcp.{}", self.domain),
-                        self.resolver.clone(),
-                    ));
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Imap(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoverySrvError::Imap(err)))
-                }
-            },
-            State::Imaps(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.imaps = records.into_iter().next().map(into_service);
-                    self.state = State::Submission(DiscoveryDnsSrv::new(
-                        format!("_submission._tcp.{}", self.domain),
-                        self.resolver.clone(),
-                    ));
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Imaps(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoverySrvError::Imaps(err)))
-                }
-            },
-            State::Submission(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.submission = records.into_iter().next().map(into_service);
-                    self.state = State::Submissions(DiscoveryDnsSrv::new(
-                        format!("_submissions._tcp.{}", self.domain),
-                        self.resolver.clone(),
-                    ));
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Submission(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoverySrvError::Submission(err)))
-                }
-            },
-            State::Submissions(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.submissions = records.into_iter().next().map(into_service);
-                    DiscoveryCoroutineState::Complete(Ok(mem::take(&mut self.report)))
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Submissions(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoverySrvError::Submissions(err)))
-                }
-            },
-            State::Done => panic!("DiscoverySrv::resume called after completion"),
-        }
-    }
-}
-
-fn into_service(record: SrvRecord) -> DiscoverySrvService {
+/// The fields of `record` a mail client uses.
+pub(crate) fn into_service(record: SrvRecord) -> DiscoverySrvService {
     DiscoverySrvService {
         host: record
             .rdata

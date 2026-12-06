@@ -1,40 +1,41 @@
 //! # OAuth 2.0 Protected Resource Metadata (RFC 9728)
 //!
-//! [`DiscoveryOauthResourceResolve`] GETs a protected resource's well-known
-//! metadata document (or the URL a 401 pointed at, see
+//! [`discovery_oauth_resource_resolve`] GETs a protected resource's
+//! well-known metadata document (or the URL a 401 pointed at, see
 //! [`challenge_resource_metadata`]) and parses it into
-//! [`DiscoveryOauthResourceMetadata`], whose `authorization_servers` point at
-//! the RFC 8414 metadata that can issue tokens for the resource. It is
-//! the structured follow-up to the `WWW-Authenticate` scheme probe.
+//! [`DiscoveryOauthResourceMetadata`], whose `authorization_servers`
+//! point at the RFC 8414 metadata that can issue tokens for the
+//! resource. It is the structured follow-up to the `WWW-Authenticate`
+//! scheme probe.
 //!
 //! Refs: <https://datatracker.ietf.org/doc/html/rfc9728>
 
+use core::fmt;
+
 use alloc::{string::String, vec::Vec};
 
+use io_free::io::Io;
 use io_http::{
-    coroutine::{HttpCoroutine, HttpCoroutineState},
-    rfc9110::{
-        challenge::HttpChallenge,
-        request::HttpRequest,
-        send::{HttpSendOutput, HttpSendYield},
-    },
-    rfc9112::send::{Http11Send, Http11SendError},
+    coroutine::HttpSendError, rfc3986::redact::HttpUrlLog, rfc9110::challenge::HttpChallenge,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-    rfc8414::insert_well_known,
+    coroutine::DiscoveryHttpIo,
+    rfc8414::{MetadataGetError, insert_well_known, metadata_get, url_log},
 };
 
 /// The metadata describing a protected resource's configuration,
 /// pointing clients at the authorization servers that can issue
 /// tokens for it.
 ///
+/// Its [`Debug`](fmt::Debug) shows the URLs through io-http's
+/// [`HttpUrlLog`].
+///
 /// Refs: <https://datatracker.ietf.org/doc/html/rfc9728#section-2>
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DiscoveryOauthResourceMetadata {
     /// The resource's identifier.
     pub resource: Url,
@@ -71,6 +72,29 @@ pub struct DiscoveryOauthResourceMetadata {
     pub resource_tos_uri: Option<Url>,
 }
 
+impl fmt::Debug for DiscoveryOauthResourceMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = url_log;
+        let servers: Vec<_> = self
+            .authorization_servers
+            .iter()
+            .map(|url| HttpUrlLog(url.as_str()))
+            .collect();
+
+        f.debug_struct("DiscoveryOauthResourceMetadata")
+            .field("resource", &HttpUrlLog(self.resource.as_str()))
+            .field("authorization_servers", &servers)
+            .field("jwks_uri", &url(&self.jwks_uri))
+            .field("scopes_supported", &self.scopes_supported)
+            .field("bearer_methods_supported", &self.bearer_methods_supported)
+            .field("resource_name", &self.resource_name)
+            .field("resource_documentation", &url(&self.resource_documentation))
+            .field("resource_policy_uri", &url(&self.resource_policy_uri))
+            .field("resource_tos_uri", &url(&self.resource_tos_uri))
+            .finish()
+    }
+}
+
 impl DiscoveryOauthResourceMetadata {
     /// Builds the metadata's well-known URL for a resource, inserting
     /// the well-known path between host and resource path components
@@ -104,17 +128,20 @@ pub fn challenge_resource_metadata(value: &str) -> Option<Url> {
         .and_then(|url| Url::parse(url).ok())
 }
 
-/// Errors emitted by [`DiscoveryOauthResourceResolve`].
-#[derive(Debug, Error)]
+/// Errors emitted by [`discovery_oauth_resource_resolve`].
+///
+/// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
+/// URLs through io-http's [`HttpUrlLog`].
+#[derive(Error)]
 pub enum DiscoveryOauthResourceResolveError {
     /// Sending the HTTP metadata request failed.
-    #[error(transparent)]
-    SendHttpFetch(#[from] Http11SendError),
+    #[error("Metadata fetch failed: {0}")]
+    SendHttpFetch(#[from] HttpSendError),
     /// The metadata JSON response could not be parsed.
     #[error(transparent)]
     ParseHttpResponse(#[from] serde_json::Error),
-    /// The metadata endpoint answered with an unexpected redirect.
-    #[error("Unexpected redirection {code} to {url}")]
+    /// The metadata endpoint answered with a redirect not followed.
+    #[error("Unexpected redirection {code} to {}", HttpUrlLog(.url.as_str()))]
     Redirect {
         /// Location the server redirected to.
         url: Url,
@@ -128,126 +155,102 @@ pub enum DiscoveryOauthResourceResolveError {
         code: u16,
     },
     /// The metadata names this resource, not the one asked.
-    #[error("Resource metadata names another resource {0}")]
+    #[error("Resource metadata names another resource {}", HttpUrlLog(.0.as_str()))]
     Resource(Url),
     /// The metadata URL, the resource or a server it names is not
     /// `https`.
-    #[error("Resource metadata URL {0} is not https")]
+    #[error("Resource metadata URL {} is not https", HttpUrlLog(.0.as_str()))]
     NotHttps(Url),
 }
 
-/// I/O-free coroutine that GETs a protected resource's metadata URL
-/// (from a `WWW-Authenticate` challenge via
-/// [`challenge_resource_metadata`], or built with
-/// [`DiscoveryOauthResourceMetadata::well_known_url`]) and parses the JSON
-/// metadata. Yields its target URL on every step so the std client
-/// routes bytes through the matching HTTPS stream.
+impl fmt::Debug for DiscoveryOauthResourceResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SendHttpFetch(err) => f.debug_tuple("SendHttpFetch").field(err).finish(),
+            Self::ParseHttpResponse(err) => f.debug_tuple("ParseHttpResponse").field(err).finish(),
+            Self::Redirect { url, code } => f
+                .debug_struct("Redirect")
+                .field("url", &HttpUrlLog(url.as_str()))
+                .field("code", code)
+                .finish(),
+            Self::Status { code } => f.debug_struct("Status").field("code", code).finish(),
+            Self::Resource(url) => f
+                .debug_tuple("Resource")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+            Self::NotHttps(url) => f
+                .debug_tuple("NotHttps")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+        }
+    }
+}
+
+impl From<MetadataGetError> for DiscoveryOauthResourceResolveError {
+    fn from(err: MetadataGetError) -> Self {
+        match err {
+            MetadataGetError::Send(err) => Self::SendHttpFetch(err),
+            MetadataGetError::Redirect(url, code) => Self::Redirect { url, code },
+            MetadataGetError::Status(code) => Self::Status { code },
+        }
+    }
+}
+
+/// GETs the metadata of `resource` at `url` (from a `WWW-Authenticate`
+/// challenge via [`challenge_resource_metadata`], or built with
+/// [`DiscoveryOauthResourceMetadata::well_known_url`]) and parses the
+/// JSON metadata.
 ///
 /// The document is refused unless it names the resource asked and
-/// every URL involved is `https`.
+/// every URL involved is `https`; a `url` that is not `https` is
+/// refused before any request. A redirect asks the host to decide,
+/// proposing to stop, and is followed as decided, five times at most,
+/// only to `https`.
 ///
 /// Refs: <https://datatracker.ietf.org/doc/html/rfc9728#section-3.3>
-pub struct DiscoveryOauthResourceResolve {
-    target: Url,
-    resource: Url,
-    send: Http11Send,
-}
-
-impl DiscoveryOauthResourceResolve {
-    /// Builds a coroutine fetching the metadata of `resource` at `url`.
-    pub fn new(url: Url, resource: Url) -> Self {
-        let request = HttpRequest::get(url.clone()).header("Accept", "application/json");
-
-        Self {
-            target: url,
-            resource,
-            send: Http11Send::new(request),
-        }
+pub async fn discovery_oauth_resource_resolve<V: DiscoveryHttpIo>(
+    io: Io<V>,
+    url: &Url,
+    resource: &Url,
+) -> Result<DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolveError> {
+    if url.scheme() != "https" {
+        return Err(DiscoveryOauthResourceResolveError::NotHttps(url.clone()));
     }
-}
 
-impl DiscoveryCoroutine for DiscoveryOauthResourceResolve {
-    type Yield = DiscoveryYield;
-    type Return = Result<DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolveError>;
+    let body = metadata_get(io, url).await?;
+    let metadata = DiscoveryOauthResourceMetadata::try_from(body.as_slice())?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        if self.target.scheme() != "https" {
-            let err = DiscoveryOauthResourceResolveError::NotHttps(self.target.clone());
-            return DiscoveryCoroutineState::Complete(Err(err));
-        }
-
-        match self.send.resume(arg) {
-            HttpCoroutineState::Complete(Ok(HttpSendOutput { response, .. }))
-                if response.status.is_success() =>
-            {
-                let body = response.body.as_slice();
-                let metadata = match DiscoveryOauthResourceMetadata::try_from(body) {
-                    Ok(metadata) => metadata,
-                    Err(err) => return DiscoveryCoroutineState::Complete(Err(err.into())),
-                };
-
-                if metadata.resource != self.resource {
-                    let err = DiscoveryOauthResourceResolveError::Resource(metadata.resource);
-                    return DiscoveryCoroutineState::Complete(Err(err));
-                }
-
-                let cleartext = [&metadata.resource]
-                    .into_iter()
-                    .chain(&metadata.authorization_servers)
-                    .chain(&metadata.jwks_uri)
-                    .find(|url| url.scheme() != "https")
-                    .cloned();
-
-                if let Some(url) = cleartext {
-                    let err = DiscoveryOauthResourceResolveError::NotHttps(url);
-                    return DiscoveryCoroutineState::Complete(Err(err));
-                }
-
-                DiscoveryCoroutineState::Complete(Ok(metadata))
-            }
-            HttpCoroutineState::Complete(Ok(HttpSendOutput { response, .. })) => {
-                DiscoveryCoroutineState::Complete(Err(DiscoveryOauthResourceResolveError::Status {
-                    code: *response.status,
-                }))
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead {
-                    url: self.target.clone(),
-                })
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite {
-                    url: self.target.clone(),
-                    bytes,
-                })
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { url, response, .. }) => {
-                DiscoveryCoroutineState::Complete(Err(
-                    DiscoveryOauthResourceResolveError::Redirect {
-                        url,
-                        code: *response.status,
-                    },
-                ))
-            }
-            HttpCoroutineState::Complete(Err(err)) => {
-                DiscoveryCoroutineState::Complete(Err(err.into()))
-            }
-        }
+    if metadata.resource != *resource {
+        return Err(DiscoveryOauthResourceResolveError::Resource(
+            metadata.resource,
+        ));
     }
+
+    let cleartext = [&metadata.resource]
+        .into_iter()
+        .chain(&metadata.authorization_servers)
+        .chain(&metadata.jwks_uri)
+        .find(|url| url.scheme() != "https")
+        .cloned();
+
+    if let Some(url) = cleartext {
+        return Err(DiscoveryOauthResourceResolveError::NotHttps(url));
+    }
+
+    Ok(metadata)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
-
     use url::Url;
 
     use crate::{
-        coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
+        client::IO,
         rfc9728::{
-            DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolve,
-            DiscoveryOauthResourceResolveError, challenge_resource_metadata,
+            DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolveError,
+            challenge_resource_metadata, discovery_oauth_resource_resolve,
         },
+        script::*,
     };
 
     /// Resolves `resource` at its well-known URL, answered with `body`.
@@ -257,28 +260,9 @@ mod tests {
     ) -> Result<DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolveError> {
         let resource: Url = resource.parse().unwrap();
         let url = DiscoveryOauthResourceMetadata::well_known_url(&resource);
-        let mut resolve = DiscoveryOauthResourceResolve::new(url, resource);
+        let resolve = discovery_oauth_resource_resolve(IO, &url, &resource);
 
-        let DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { .. }) =
-            resolve.resume(None)
-        else {
-            panic!("expected a request to be written");
-        };
-        let DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { .. }) =
-            resolve.resume(None)
-        else {
-            panic!("expected the response to be read");
-        };
-
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let DiscoveryCoroutineState::Complete(res) = resolve.resume(Some(reply.as_bytes())) else {
-            panic!("expected the resolve to complete");
-        };
-
-        res
+        script(resolve, vec![ok(body.as_bytes())]).output
     }
 
     #[test]
@@ -321,9 +305,10 @@ mod tests {
         );
     }
 
+    /// The fastmail shape (one Bearer challenge, quoted parameter), then
+    /// extra challenges and parameters riding along.
     #[test]
     fn challenge_yields_the_metadata_url() {
-        // The fastmail shape: one Bearer challenge, quoted parameter.
         let challenge = r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/jmap/session""#;
         let url = challenge_resource_metadata(challenge).unwrap();
         assert_eq!(
@@ -331,12 +316,21 @@ mod tests {
             "https://api.example.com/.well-known/oauth-protected-resource/jmap/session",
         );
 
-        // Extra challenges and parameters ride along.
         let challenge = r#"Basic realm="dav", Bearer resource_metadata="https://example.com/meta", error="invalid_token""#;
         let url = challenge_resource_metadata(challenge).unwrap();
         assert_eq!(url.as_str(), "https://example.com/meta");
 
         assert!(challenge_resource_metadata("Bearer realm=\"x\"").is_none());
         assert!(challenge_resource_metadata("Bearer resource_metadata=").is_none());
+    }
+
+    #[test]
+    fn the_debug_of_the_metadata_redacts_its_urls() {
+        let body = br#"{"resource":"https://dav.example.com/?k=s3cr3t","authorization_servers":["https://id.example.com/?k=s3cr3t"],"resource_tos_uri":"https://dav.example.com/tos?k=s3cr3t"}"#;
+        let metadata = DiscoveryOauthResourceMetadata::try_from(&body[..]).unwrap();
+
+        let shown = alloc::format!("{metadata:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("id.example.com"), "{shown}");
     }
 }

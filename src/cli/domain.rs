@@ -10,11 +10,10 @@ use pimalaya_cli::printer::Printer;
 use pimalaya_stream::tls::Tls;
 
 use crate::{
-    cli::common::{CALENDAR, CONTACT, ConfigsOutput, EMAIL, FILE, ServerArg, only},
-    compose::{
-        client::DiscoveryComposeClientStd,
-        config::{DiscoveryService, DiscoveryServiceConfig},
+    cli::common::{
+        CALENDAR, CONTACT, ConfigsOutput, DiscoveryCliCompose, EMAIL, FILE, ServerArg, only,
     },
+    compose::config::{DiscoveryService, DiscoveryServiceConfig},
     rfc6764::service::DiscoveryDavService,
 };
 
@@ -212,7 +211,7 @@ impl ContactCommand {
 /// Runs the email mechanisms in priority order and returns the first
 /// non-empty result: provider rules, then autoconfig, PACC, SRV and
 /// finally JMAP. Lazy: nothing runs past the first hit.
-fn first_email(client: &DiscoveryComposeClientStd, email: &str) -> Vec<DiscoveryServiceConfig> {
+fn first_email(client: &DiscoveryCliCompose, email: &str) -> Vec<DiscoveryServiceConfig> {
     let mut configs = only(client.provider(email), EMAIL);
 
     if configs.is_empty() {
@@ -234,7 +233,7 @@ fn first_email(client: &DiscoveryComposeClientStd, email: &str) -> Vec<Discovery
 /// Runs the DAV-domain mechanisms in priority order and returns the
 /// first non-empty result: the DAV resolve, then PACC, then JMAP.
 fn first_dav(
-    client: &DiscoveryComposeClientStd,
+    client: &DiscoveryCliCompose,
     domain: &str,
     service: DiscoveryDavService,
     services: &[DiscoveryService],

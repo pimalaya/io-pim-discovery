@@ -1,49 +1,56 @@
 //! # `.well-known/jmap` session probe (RFC 8620 §2.2)
 //!
-//! [`DiscoveryJmapWellKnown`] GETs `<origin>/.well-known/jmap` and follows any
-//! redirect chain (RFC 8620 locates the session resource "following
-//! any redirects"; apex domains routinely bounce through marketing
-//! hosts), then validates the terminal response before reporting it
-//! as the JMAP Session resource. A 2xx qualifies when its body is a
-//! session object (RFC 8620 §2: `capabilities` holding the core
-//! capability, and `apiUrl`), whatever its content type. A 401
-//! qualifies when it carries a `WWW-Authenticate` challenge: discovery
-//! runs unauthenticated by design, so the credentials it asks for are
-//! the only sign of the session. Anything else, including the HTML
-//! login page an apex domain bounces `.well-known/*` onto, resolves to
-//! `None` (no JMAP behind that origin). The walk itself is the shared
-//! [`DiscoveryHttpWalk`].
+//! [`discovery_jmap_well_known_probe`] GETs `<origin>/.well-known/jmap`
+//! and follows any redirect chain (RFC 8620 locates the session
+//! resource "following any redirects"; apex domains routinely bounce
+//! through marketing hosts), then validates the terminal response
+//! before reporting it as the JMAP Session resource. A 2xx qualifies
+//! when its body is a session object (RFC 8620 §2: `capabilities`
+//! holding the core capability, and `apiUrl`), whatever its content
+//! type. A 401 qualifies when it carries a `WWW-Authenticate`
+//! challenge: discovery runs unauthenticated by design, so the
+//! credentials it asks for are the only sign of the session. Anything
+//! else, including the HTML login page an apex domain bounces
+//! `.well-known/*` onto, resolves to `None` (no JMAP behind that
+//! origin). The walk itself is the shared [`discovery_http_walk`]: the
+//! session found comes back at the URL the chain ended at.
+//!
+//! [`discovery_http_walk`]: crate::shared::walk::discovery_http_walk
+
+use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::{rfc8615::well_known::Http11WellKnownError, rfc9110::request::HttpRequest};
+use io_free::io::Io;
+use io_http::{
+    coroutine::HttpSendError, rfc3986::redact::HttpUrlLog, rfc9110::request::HttpRequest,
+};
 use log::trace;
 use serde_json::Value;
 use thiserror::Error;
 use url::Url;
 
-use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-    rfc9110::auth_schemes,
-    shared::walk::DiscoveryHttpWalk,
-};
+use crate::{coroutine::DiscoveryHttpIo, rfc9110::auth_schemes, shared::walk::discovery_http_walk};
 
 /// The capability every JMAP session advertises (RFC 8620 §2).
 const JMAP_CORE: &str = "urn:ietf:params:jmap:core";
 
-/// Errors emitted by [`DiscoveryJmapWellKnown`].
+/// Errors emitted by [`discovery_jmap_well_known_probe`].
 #[derive(Debug, Error)]
 pub enum DiscoveryJmapWellKnownError {
-    /// The underlying well-known HTTP probe failed.
-    #[error(transparent)]
-    Http(#[from] Http11WellKnownError),
+    /// The underlying HTTP exchange failed.
+    #[error("JMAP well-known probe failed: {0}")]
+    Http(#[from] HttpSendError),
 }
 
 /// The JMAP Session resource located by the probe: its URL and the
 /// lowercased authentication schemes its unauthenticated 401
 /// advertised through `WWW-Authenticate` (empty when the terminal
 /// response was a 2xx, or advertised nothing).
-#[derive(Clone, Debug)]
+///
+/// Its [`Debug`](fmt::Debug) shows the URL through io-http's
+/// [`HttpUrlLog`].
+#[derive(Clone)]
 pub struct DiscoveryJmapSessionResource {
     /// URL of the JMAP Session resource (RFC 8620 §2).
     pub url: Url,
@@ -52,73 +59,55 @@ pub struct DiscoveryJmapSessionResource {
     pub auth_schemes: Vec<String>,
 }
 
-/// I/O-free `.well-known/jmap` session probe. Yields its current
-/// target URL on every step so the std client routes bytes through
-/// the matching HTTPS stream, hopping streams when a redirect crosses
-/// origins. Completes with the session resource, or `None` when the
-/// origin serves no JMAP.
-pub struct DiscoveryJmapWellKnown {
-    walk: DiscoveryHttpWalk,
-}
-
-impl DiscoveryJmapWellKnown {
-    /// Builds a probe against `origin`, a scheme + host + port root
-    /// such as `https://api.example.com/`.
-    pub fn new(origin: Url) -> Self {
-        let mut url = origin;
-        url.set_path("/.well-known/jmap");
-
-        let request = HttpRequest::get(url).header("Accept", "application/json");
-
-        Self {
-            walk: DiscoveryHttpWalk::new(request),
-        }
+impl fmt::Debug for DiscoveryJmapSessionResource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryJmapSessionResource")
+            .field("url", &HttpUrlLog(self.url.as_str()))
+            .field("auth_schemes", &self.auth_schemes)
+            .finish()
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryJmapWellKnown {
-    type Yield = DiscoveryYield;
-    type Return = Result<Option<DiscoveryJmapSessionResource>, DiscoveryJmapWellKnownError>;
+/// Probes `.well-known/jmap` on `origin`, a scheme + host + port root
+/// such as `https://api.example.com/`: the session resource, or `None`
+/// when the origin serves no JMAP.
+pub async fn discovery_jmap_well_known_probe<V: DiscoveryHttpIo>(
+    io: Io<V>,
+    origin: &Url,
+) -> Result<Option<DiscoveryJmapSessionResource>, DiscoveryJmapWellKnownError> {
+    let mut url = origin.clone();
+    url.set_path("/.well-known/jmap");
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match self.walk.resume(arg) {
-            DiscoveryCoroutineState::Yielded(y) => DiscoveryCoroutineState::Yielded(y),
-            DiscoveryCoroutineState::Complete(Ok(None)) => {
-                trace!("well-known jmap redirect chain looped, no JMAP behind this origin");
-                DiscoveryCoroutineState::Complete(Ok(None))
-            }
-            DiscoveryCoroutineState::Complete(Ok(Some(output))) => {
-                let status = *output.response.status;
-                let auth_schemes = auth_schemes(&output.response);
+    let request = HttpRequest::get(url).header("Accept", "application/json");
 
-                let session = match status {
-                    200..=299 => is_session(&output.response.body),
-                    401 => !auth_schemes.is_empty(),
-                    _ => false,
-                };
+    let Some(output) = discovery_http_walk(io, request).await? else {
+        trace!("well-known jmap redirect not followed, no JMAP behind this origin");
+        return Ok(None);
+    };
 
-                if !session {
-                    trace!(
-                        "well-known jmap answered {status} without a session, no JMAP behind this origin"
-                    );
-                    return DiscoveryCoroutineState::Complete(Ok(None));
-                }
+    let status = *output.response.status;
+    let auth_schemes = auth_schemes(&output.response);
 
-                trace!(
-                    "well-known jmap answered {status}, session lives at {} (schemes {auth_schemes:?})",
-                    output.url
-                );
+    let session = match status {
+        200..=299 => is_session(&output.response.body),
+        401 => !auth_schemes.is_empty(),
+        _ => false,
+    };
 
-                DiscoveryCoroutineState::Complete(Ok(Some(DiscoveryJmapSessionResource {
-                    url: output.url,
-                    auth_schemes,
-                })))
-            }
-            DiscoveryCoroutineState::Complete(Err(err)) => {
-                DiscoveryCoroutineState::Complete(Err(err.into()))
-            }
-        }
+    if !session {
+        trace!("well-known jmap answered {status} without a session, no JMAP behind this origin");
+        return Ok(None);
     }
+
+    trace!(
+        "well-known jmap answered {status}, session lives at {} (schemes {auth_schemes:?})",
+        HttpUrlLog(output.url.as_str())
+    );
+
+    Ok(Some(DiscoveryJmapSessionResource {
+        url: output.url,
+        auth_schemes,
+    }))
 }
 
 /// Whether `body` is a JMAP Session object (RFC 8620 §2): a JSON
@@ -139,139 +128,131 @@ fn is_session(body: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::String, vec};
+    use alloc::{string::String, vec, vec::Vec};
 
     use url::Url;
 
     use crate::{
-        coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
+        client::IO,
         rfc8620::well_known::{
-            DiscoveryJmapSessionResource, DiscoveryJmapWellKnown, DiscoveryJmapWellKnownError,
+            DiscoveryJmapSessionResource, DiscoveryJmapWellKnownError,
+            discovery_jmap_well_known_probe,
         },
+        script::*,
     };
 
-    type State = DiscoveryCoroutineState<
-        DiscoveryYield,
-        Result<Option<DiscoveryJmapSessionResource>, DiscoveryJmapWellKnownError>,
-    >;
+    const SESSION: &[u8] = br#"{"capabilities":{"urn:ietf:params:jmap:core":{}},"apiUrl":"https://jmap.example.com/api/"}"#;
 
-    const SESSION: &str = r#"{"capabilities":{"urn:ietf:params:jmap:core":{}},"apiUrl":"https://jmap.example.com/api/"}"#;
-
-    /// Starts a probe against `https://example.com/`, checking the
+    /// Probes `https://example.com/` against `replies`, checking the
     /// request asks for JSON.
-    fn probe() -> DiscoveryJmapWellKnown {
-        let mut probe = DiscoveryJmapWellKnown::new(Url::parse("https://example.com/").unwrap());
+    fn probe(
+        replies: Vec<Reply>,
+    ) -> Run<Result<Option<DiscoveryJmapSessionResource>, DiscoveryJmapWellKnownError>> {
+        let origin = Url::parse("https://example.com/").unwrap();
+        let run = script(discovery_jmap_well_known_probe(IO, &origin), replies);
 
-        let DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { bytes, .. }) =
-            probe.resume(None)
-        else {
-            panic!("expected the request to be written");
-        };
-
-        let request = String::from_utf8(bytes).unwrap().to_ascii_lowercase();
+        let request = crate::script::wire(run.requests()[0]).to_ascii_lowercase();
         assert!(request.contains("accept: application/json\r\n"));
 
-        probe
+        run
     }
 
-    /// Feeds `reply` as the response to the pending request.
-    fn answer(probe: &mut DiscoveryJmapWellKnown, reply: &str) -> State {
-        let DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { .. }) = probe.resume(None)
-        else {
-            panic!("expected the response to be read");
-        };
-
-        probe.resume(Some(reply.as_bytes()))
-    }
-
-    /// Unwraps the resolved session of a completed probe.
-    fn resolved(state: State) -> Option<DiscoveryJmapSessionResource> {
-        let DiscoveryCoroutineState::Complete(Ok(session)) = state else {
-            panic!("expected the probe to complete");
-        };
-
-        session
-    }
-
-    /// Builds a raw HTTP response out of its head and body.
-    fn reply(head: &str, body: &str) -> String {
-        format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    /// The session of a probe answered with `reply` alone.
+    fn resolved(reply: Reply) -> Option<DiscoveryJmapSessionResource> {
+        probe(vec![reply]).output.unwrap()
     }
 
     #[test]
     fn html_login_page_is_not_a_session() {
-        // The ik.me shape: `.well-known/jmap` lands on a login form.
-        let mut probe = probe();
-        let html = reply(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html",
-            "<html>login</html>",
-        );
+        let html = Reply::Send(Ok(response(
+            200,
+            &[("Content-Type", "text/html")],
+            b"<html>login</html>",
+        )));
 
-        assert!(resolved(answer(&mut probe, &html)).is_none());
+        assert!(resolved(html).is_none());
     }
 
     #[test]
     fn json_without_core_capability_is_not_a_session() {
-        let mut probe = probe();
-        let json = reply(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json",
-            r#"{"capabilities":{},"apiUrl":"https://jmap.example.com/api/"}"#,
-        );
+        let json = Reply::Send(Ok(response(
+            200,
+            &[("Content-Type", "application/json")],
+            br#"{"capabilities":{},"apiUrl":"https://jmap.example.com/api/"}"#,
+        )));
 
-        assert!(resolved(answer(&mut probe, &json)).is_none());
+        assert!(resolved(json).is_none());
     }
 
     #[test]
     fn session_object_is_a_session_whatever_its_content_type() {
-        let mut probe = probe();
-        let json = reply("HTTP/1.1 200 OK\r\nContent-Type: text/plain", SESSION);
+        let json = Reply::Send(Ok(response(
+            200,
+            &[("Content-Type", "text/plain")],
+            SESSION,
+        )));
 
-        let session = resolved(answer(&mut probe, &json)).unwrap();
+        let session = resolved(json).unwrap();
         assert_eq!(session.url.as_str(), "https://example.com/.well-known/jmap");
         assert!(session.auth_schemes.is_empty());
     }
 
     #[test]
     fn unchallenged_401_is_not_a_session() {
-        let mut probe = probe();
-        let portal = reply(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain",
-            "Unauthorized",
-        );
+        let portal = Reply::Send(Ok(response(
+            401,
+            &[("Content-Type", "text/plain")],
+            b"Unauthorized",
+        )));
 
-        assert!(resolved(answer(&mut probe, &portal)).is_none());
+        assert!(resolved(portal).is_none());
     }
 
     #[test]
     fn challenged_401_is_a_session() {
-        // The Fastmail shape: a plain-text 401 with a Bearer challenge.
-        let mut probe = probe();
-        let challenge = reply(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nWWW-Authenticate: Bearer resource_metadata=\"https://example.com/meta\"",
-            "No Authorization header",
-        );
+        let challenge = Reply::Send(Ok(response(
+            401,
+            &[
+                ("Content-Type", "text/plain"),
+                (
+                    "WWW-Authenticate",
+                    "Bearer resource_metadata=\"https://example.com/meta\"",
+                ),
+            ],
+            b"No Authorization header",
+        )));
 
-        let session = resolved(answer(&mut probe, &challenge)).unwrap();
+        let session = resolved(challenge).unwrap();
         assert_eq!(session.auth_schemes, vec![String::from("bearer")]);
     }
 
     #[test]
     fn session_is_validated_at_the_end_of_the_redirect_chain() {
-        let mut probe = probe();
-        let redirect = reply(
-            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://jmap.example.com/session",
-            "",
+        let redirect = send_with(301, &[("Location", "https://jmap.example.com/session")]);
+        let json = Reply::Send(Ok(response(
+            200,
+            &[("Content-Type", "application/json")],
+            SESSION,
+        )));
+        let run = probe(vec![redirect, json]);
+
+        assert_eq!(
+            run.requests()[1].url.as_str(),
+            "https://jmap.example.com/session"
         );
-
-        let DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { url, .. }) =
-            answer(&mut probe, &redirect)
-        else {
-            panic!("expected the redirect to be followed");
-        };
-        assert_eq!(url.as_str(), "https://jmap.example.com/session");
-
-        let json = reply("HTTP/1.1 200 OK\r\nContent-Type: application/json", SESSION);
-        let session = resolved(answer(&mut probe, &json)).unwrap();
+        let session = run.output.unwrap().unwrap();
         assert_eq!(session.url.as_str(), "https://jmap.example.com/session");
+    }
+
+    #[test]
+    fn the_debug_of_a_session_resource_redacts_its_url() {
+        let session = DiscoveryJmapSessionResource {
+            url: Url::parse("https://jmap.example.com/session?k=s3cr3t").unwrap(),
+            auth_schemes: Vec::new(),
+        };
+
+        let shown = alloc::format!("{session:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("jmap.example.com/session"), "{shown}");
     }
 }

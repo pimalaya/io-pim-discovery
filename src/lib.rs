@@ -11,20 +11,52 @@
 //! OAuth 2.0 authorization-server and protected-resource metadata
 //! (RFC 8414, RFC 9728).
 //!
-//! Like the rest of the io-* family the crate is layered. The
-//! coroutine layer is no_std state machines that emit read and write
-//! requests without performing any I/O, one module per mechanism or
-//! RFC, behind the client feature. The std layer wraps them into
-//! standard, blocking clients over a stream, and the stream feature
-//! adds the ones opening their own connections. The CLI layer, behind
-//! the cli feature, exposes discovery as a command-line binary. One
-//! mechanism needs std without the std layer: autoconfig, whose XML
-//! parser is a std crate.
+//! ## The coroutines
 //!
-//! The compose module reduces the individual mechanisms into a single
-//! ranked list of service configurations, and the shared module holds
-//! the DNS and HTTP plumbing they have in common. Every module sits
-//! behind a cargo feature named after its mechanism or RFC.
+//! Every coroutine is an `async fn` taking an [io-free] `Io` token
+//! first, written on io-free's core: it performs no I/O, each request
+//! it awaits suspending it until its host answers. Each is bounded by
+//! the requests it asks, never by a concrete vocabulary:
+//!
+//! - a DNS lookup asks io-free's network requests (connect, read,
+//!   write, close) to speak DNS over TCP to a `tcp://host:port`
+//!   resolver, with the RFC 1035 length framing, or io-http's
+//!   `HttpSend` to speak DNS over HTTPS (RFC 8484) to an `https://`
+//!   one ([`coroutine::DiscoveryDnsIo`]);
+//! - an HTTP probe asks io-http's `HttpSend`, and `HttpRedirectDecide`
+//!   where a redirect belongs to the discovery (a well-known URI, an
+//!   autoconfig or metadata document): the coroutine proposes, the
+//!   host decides, and the coroutine alone builds the next request,
+//!   never leaving HTTP or TLS whatever the host answers
+//!   ([`coroutine::DiscoveryHttpIo`]).
+//!
+//! [`coroutine::Discovery`] is the vocabulary holding them all. One
+//! module per mechanism or RFC holds its coroutines, behind a cargo
+//! feature named after it; the `shared` module holds the DNS
+//! transport, the HTTP fetch and the redirect walk they have in
+//! common.
+//!
+//! ## The clients
+//!
+//! The [`client`] module (`client` feature, no std) holds the
+//! `DiscoveryClient` and `DiscoveryClientAsync` trait pair: an
+//! application implements `run` on its own host and inherits one
+//! method per coroutine. Under `std`, `DiscoveryClientStd` implements
+//! it over pimalaya-stream's `NetHost` and io-http's layer. The crate
+//! picks no TLS provider: the application enables one on
+//! pimalaya-stream.
+//!
+//! The `compose` module reduces the mechanisms into one ranked list
+//! of service configurations; under `std`, its orchestrator runs them
+//! in parallel, each on a client of its own, over any implementation
+//! of the trait pair.
+//!
+//! The `cli` feature adds the `pim-discovery` binary, an application
+//! running the orchestrator on hosts of its own. One mechanism needs
+//! std without the `std` feature: autoconfig, whose XML parser is a
+//! std crate.
+//!
+//! [io-free]: io_free
 
 #[allow(unused_imports)]
 #[macro_use]
@@ -36,10 +68,9 @@ extern crate std;
 pub mod autoconfig;
 #[cfg(feature = "cli")]
 pub mod cli;
-// NOTE: the compose bricks need at least one discovery mechanism to
-// compose; without a mechanism there is nothing to reduce. The std
-// orchestrator inside (compose::client) is further gated on the
-// stream feature.
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod client;
 #[cfg(any(
     feature = "autoconfig",
     feature = "pacc",
@@ -65,6 +96,19 @@ pub mod rfc8620;
 pub mod rfc9110;
 #[cfg(feature = "rfc9728")]
 pub mod rfc9728;
+#[cfg(all(test, feature = "client"))]
+#[cfg_attr(
+    not(all(
+        feature = "autoconfig",
+        feature = "pacc",
+        feature = "rfc6764",
+        feature = "rfc8414",
+        feature = "rfc8620",
+        feature = "std"
+    )),
+    allow(dead_code)
+)]
+mod script;
 #[cfg(any(
     feature = "autoconfig",
     feature = "pacc",

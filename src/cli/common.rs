@@ -13,8 +13,9 @@ use pimalaya_cli::{columns::Columns, sanitize};
 use pimalaya_stream::tls::Tls;
 
 use crate::{
+    cli::host::DiscoveryCliHost,
     compose::{
-        client::DiscoveryComposeClientStd,
+        client::DiscoveryCompose,
         config::{
             DiscoveryAuthMethod, DiscoveryConfigSource, DiscoveryConfigTrust, DiscoveryEndpoint,
             DiscoverySecurity, DiscoveryService, DiscoveryServiceConfig,
@@ -23,6 +24,9 @@ use crate::{
     },
     shared::dns::{DNS_SERVER, resolver_url},
 };
+
+/// The orchestrator the commands run, over the CLI's own hosts.
+pub type DiscoveryCliCompose = DiscoveryCompose<DiscoveryCliHost>;
 
 /// Services of the email domain (JMAP included: it serves mail too;
 /// ManageSieve manages server-side mail filters).
@@ -71,18 +75,25 @@ pub struct ServerArg {
 }
 
 impl ServerArg {
-    /// Builds a compose client resolving DNS through the flag and
-    /// running the HTTPS mechanisms over `tls`.
-    pub fn client(&self, tls: &Tls) -> Result<DiscoveryComposeClientStd> {
-        let dns = resolver_url(&self.server)?;
-        let client = DiscoveryComposeClientStd::new(dns, tls.clone());
+    /// Builds the orchestrator resolving DNS through the flag, each
+    /// mechanism running on a [`DiscoveryCliHost`] of its own, its
+    /// HTTPS connections secured with `tls`.
+    pub fn client(&self, tls: &Tls) -> Result<DiscoveryCliCompose> {
+        let resolver = resolver_url(&self.server)?;
+        let dns = resolver.clone();
+        let tls = tls.clone();
+
+        let client = DiscoveryCompose::from_fn(resolver, move |secure_only| {
+            DiscoveryCliHost::new(dns.clone(), tls.clone(), secure_only)
+        });
+
         Ok(client.with_secure_only(self.secure_only))
     }
 
     /// Same as [`client`](Self::client), then checks that the resolver
     /// answers for the domain of `input` (an address or a domain), so
     /// a resolver failure is an error rather than an empty list.
-    pub fn checked_client(&self, tls: &Tls, input: &str) -> Result<DiscoveryComposeClientStd> {
+    pub fn checked_client(&self, tls: &Tls, input: &str) -> Result<DiscoveryCliCompose> {
         let client = self.client(tls)?;
         client.check_resolver(input)?;
         Ok(client)

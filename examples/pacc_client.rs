@@ -1,16 +1,16 @@
-//! Drives [`DiscoveryPaccClientStd`] end-to-end. The client opens
-//! HTTPS and DNS streams lazily and reuses them across the
-//! coroutine; the caller only configures the resolver (and
-//! optionally the TLS profile via `with_tls`).
+//! Drives [`DiscoveryClientStd`] end-to-end: the client opens its HTTPS
+//! and DNS connections as the lookups need them; the caller only
+//! configures the resolver (and optionally the TLS of the options).
 //!
 //! ```sh
-//! DOMAIN=fastmail.com DNS=1.1.1.1:53 \
-//!   cargo run --example pacc-client --features pacc,client
+//! DOMAIN=example.org DNS=1.1.1.1:53 \
+//!   cargo run --example pacc-client \
+//!   --features pacc,std,pimalaya-stream/rustls-ring
 //! ```
 
 use std::env;
 
-use io_pim_discovery::pacc::client::DiscoveryPaccClientStd;
+use io_pim_discovery::client::{DiscoveryClient, DiscoveryClientStd};
 use url::Url;
 
 fn main() {
@@ -20,7 +20,7 @@ fn main() {
     let dns = env::var("DNS").unwrap_or_else(|_| String::from("1.1.1.1:53"));
     let resolver = Url::parse(&format!("tcp://{dns}")).expect("DNS must be `host:port`");
 
-    let mut client = DiscoveryPaccClientStd::new(resolver);
-    let config = client.discover(&domain).unwrap();
-    println!("{config:#?}");
+    let mut client = DiscoveryClientStd::new(resolver, Default::default());
+    let output = client.pacc_resolve(&domain).unwrap();
+    println!("{output:#?}");
 }

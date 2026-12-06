@@ -4,9 +4,9 @@ PIM discovery CLI and client library for Rust
 
 This project is composed of 3 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std state machines containing the whole discovery logic, usable anywhere (`client` feature, plus one feature per mechanism, each implying `client`)
-- Mid-level **clients**, based on coroutines (standard, blocking; `std` feature, `stream` adds the connecting clients, and `rustls-ring`, `rustls-aws` or `native-tls` select their TLS provider, each implying `std`)
-- High-level **CLI**, based on the std clients (`cli` feature)
+- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole discovery logic, usable anywhere, and the `DiscoveryClient` trait pair an application implements on its own host (`client` feature, plus one feature per mechanism, each implying `client`)
+- Mid-level **client**, based on coroutines: `DiscoveryClientStd`, standard and blocking, over pimalaya-stream's `NetHost` and io-http's layer, and the parallel compose orchestrator (`std` feature; the application enables a TLS provider on pimalaya-stream)
+- High-level **CLI**, an application running the orchestrator on hosts of its own (`cli` feature)
 
 ## Table of contents
 
@@ -24,13 +24,13 @@ This project is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines, usable from any blocking or async runtime.
+- **I/O-free coroutines**: no_std `async fn`s on io-free, usable from any blocking or async runtime.
 - **Email discovery**: IMAP, POP3 and SMTP servers through autoconfig, the ISPDB, DNS SRV and PACC.
 - **Calendar and contacts discovery**: CalDAV and CardDAV context roots through DNS SRV and well-known URIs.
 - **JMAP discovery**: the session URL through DNS SRV and the well-known URI.
 - **Authentication discovery**: a URL's auth schemes and its OAuth 2.0 server metadata.
 - **Unified compose**: every mechanism from one email address, in one ranked list.
-- **CLI**: `pim-discovery`, with TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`).
+- **CLI**: `pim-discovery`, with TLS via Rustls (ring), or another provider enabled on pimalaya-stream.
 
 > [!TIP]
 > io-pim-discovery is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate each mechanism. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-pim-discovery/latest/features).

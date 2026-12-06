@@ -1,33 +1,34 @@
-//! # Mozilla autoconfig `mailconf=<URL>` TXT discovery coroutine
+//! # Mozilla autoconfig `mailconf=<URL>` TXT lookup
 //!
-//! [`DiscoveryMailconf`] wraps the shared [`DiscoveryDnsTxt`]
-//! coroutine to query TXT records for a domain and locate one
-//! prefixed with `mailconf=`. Per the Mozilla
+//! [`discovery_mailconf_lookup`] wraps the shared
+//! [`discovery_dns_txt_lookup`] to query TXT records for a domain and
+//! locate one prefixed with `mailconf=`. Per the Mozilla
 //! [Autoconfiguration] convention, that prefix introduces a URL
 //! pointing at an autoconfig XML document.
 //!
 //! Per RFC 1035 §3.3.14 a TXT record is a sequence of length-prefixed
 //! character-strings. Long values may be split across multiple
-//! character-strings; the coroutine concatenates them (no separator,
-//! per RFC 6376 §3.6.2.2 / RFC 7208 §3.3) before checking the prefix.
+//! character-strings; the lookup concatenates them (no separator, per
+//! RFC 6376 §3.6.2.2 / RFC 7208 §3.3) before checking the prefix.
 //!
 //! Per-record failures (missing `mailconf=` prefix, non-UTF-8 value,
-//! malformed URL) are skipped silently: the coroutine only fails if
-//! no record at the queried name yields a valid URL.
+//! malformed URL) are skipped silently: the lookup only fails if no
+//! record at the queried name yields a valid URL.
 //!
 //! [Autoconfiguration]: https://wiki.mozilla.org/Thunderbird:Autoconfiguration
 
 use core::str;
 
-use alloc::{string::ToString, vec::Vec};
+use alloc::vec::Vec;
 
+use io_free::io::Io;
 use log::trace;
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-    shared::dns::{DiscoveryDnsTxt, DiscoveryDnsTxtError},
+    coroutine::DiscoveryDnsIo,
+    shared::dns::{DiscoveryDnsTxtError, discovery_dns_txt_lookup},
 };
 
 /// Errors that can occur during a single mailconf discovery.
@@ -41,63 +42,40 @@ pub enum DiscoveryMailconfError {
     NoMailconfRecord,
 }
 
-/// I/O-free coroutine that performs a TXT lookup and extracts the
-/// first valid `mailconf=<URL>` value.
-pub struct DiscoveryMailconf {
-    txt: DiscoveryDnsTxt,
-}
+/// Looks the TXT records of `domain` up against `resolver` (a
+/// `tcp://host:port` resolver or an RFC 8484 one) and returns the first
+/// valid `mailconf=<URL>` value.
+pub async fn discovery_mailconf_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<Url, DiscoveryMailconfError> {
+    let records = discovery_dns_txt_lookup(io, resolver, domain).await?;
 
-impl DiscoveryMailconf {
-    /// Returns a coroutine ready to query `domain` for TXT records on
-    /// the first [`resume`]. `resolver` must be a `tcp://host:port`
-    /// URL pointing at a DNS-over-TCP resolver.
-    ///
-    /// [`resume`]: DiscoveryMailconf::resume
-    pub fn new(domain: impl ToString, resolver: Url) -> Self {
-        Self {
-            txt: DiscoveryDnsTxt::new(domain, resolver),
+    for record in records {
+        let mut joined = Vec::new();
+
+        for cs in record.rdata.iter() {
+            joined.extend_from_slice(&cs.octets);
         }
+
+        let Some(value) = joined.strip_prefix(b"mailconf=") else {
+            trace!("no `mailconf=` prefix in TXT record, skip");
+            continue;
+        };
+
+        let Ok(url_str) = str::from_utf8(value) else {
+            trace!("`mailconf=` TXT value is not valid UTF-8, skip");
+            continue;
+        };
+
+        let Ok(url) = Url::parse(url_str.trim()) else {
+            trace!("`mailconf=` TXT value is not a valid URL, skip");
+            continue;
+        };
+
+        return Ok(url);
     }
-}
 
-impl DiscoveryCoroutine for DiscoveryMailconf {
-    type Yield = DiscoveryYield;
-    type Return = Result<Url, DiscoveryMailconfError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match self.txt.resume(arg) {
-            DiscoveryCoroutineState::Yielded(y) => DiscoveryCoroutineState::Yielded(y),
-            DiscoveryCoroutineState::Complete(Err(err)) => {
-                DiscoveryCoroutineState::Complete(Err(err.into()))
-            }
-            DiscoveryCoroutineState::Complete(Ok(records)) => {
-                for record in records {
-                    let mut joined = Vec::new();
-
-                    for cs in record.rdata.iter() {
-                        joined.extend_from_slice(&cs.octets);
-                    }
-
-                    let Some(value) = joined.strip_prefix(b"mailconf=") else {
-                        trace!("no `mailconf=` prefix in TXT record, skip");
-                        continue;
-                    };
-
-                    let Ok(url_str) = str::from_utf8(value) else {
-                        trace!("`mailconf=` TXT value is not valid UTF-8, skip");
-                        continue;
-                    };
-
-                    let Ok(url) = Url::parse(url_str.trim()) else {
-                        trace!("`mailconf=` TXT value `{url_str}` is not a valid URL, skip");
-                        continue;
-                    };
-
-                    return DiscoveryCoroutineState::Complete(Ok(url));
-                }
-
-                DiscoveryCoroutineState::Complete(Err(DiscoveryMailconfError::NoMailconfRecord))
-            }
-        }
-    }
+    Err(DiscoveryMailconfError::NoMailconfRecord)
 }

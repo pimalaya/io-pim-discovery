@@ -1,16 +1,10 @@
-//! # DNS MX query coroutine
+//! # DNS MX lookup
 //!
-//! [`DiscoveryDnsMx`] sends one DNS MX question through the shared
-//! [`DiscoveryDnsExchange`] transport (DNS-over-TCP or RFC 8484
-//! DNS-over-HTTPS, picked from the resolver URL scheme) and parses
-//! the response into MX answer records sorted by ascending preference
-//! (best first, per RFC 5321 §5.1).
-//!
-//! Each yielded [`DiscoveryYield::WantsRead`] /
-//! [`DiscoveryYield::WantsWrite`] carries the `resolver` URL so the
-//! runtime can route bytes to the correct stream.
-
-use core::mem;
+//! [`discovery_dns_mx_lookup`] asks one DNS MX question through the
+//! shared DNS transport (DNS over TCP or RFC 8484 DNS over HTTPS,
+//! picked from the resolver URL scheme) and parses the response into
+//! MX answer records sorted by ascending preference (best first, per
+//! RFC 5321 §5.1).
 
 use alloc::{
     string::{String, ToString},
@@ -19,25 +13,26 @@ use alloc::{
 
 use domain::new::{
     base::{
-        HeaderFlags, MessageItem, QClass, QType, Question, Record,
-        build::{MessageBuildError, MessageBuilder},
-        name::{NameBuf, NameCompressor, NameParseError, RevNameBuf},
+        MessageItem, QType, Record,
+        build::MessageBuildError,
+        name::{NameBuf, NameParseError, RevNameBuf},
         parse::MessageParser,
-        wire::{AsBytes, U16},
     },
     rdata::{Mx, RecordData},
 };
+use io_free::{io::Io, net::NetError};
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
+    coroutine::DiscoveryDnsIo,
     shared::dns::{
-        DNS_QUERY_BUF_SIZE, DiscoveryDnsExchange, DiscoveryDnsExchangeError, absolute_name,
+        DNS_QUERY_BUF_SIZE, DiscoveryDns, DiscoveryDnsExchangeError, DnsQueryError,
+        dns_answer_owners, dns_name,
     },
 };
 
-/// Owned DNS MX answer record returned by [`DiscoveryDnsMx`].
+/// Owned DNS MX answer record returned by [`discovery_dns_mx_lookup`].
 pub type MxRecord = Record<RevNameBuf, Mx<NameBuf>>;
 
 /// Errors that can occur during a single DNS MX exchange.
@@ -60,140 +55,66 @@ pub enum DiscoveryDnsMxError {
     Exchange(#[source] DiscoveryDnsExchangeError),
 }
 
-/// Internal state of the [`DiscoveryDnsMx`] coroutine.
-#[derive(Debug, Default)]
-enum State {
-    /// First step: the coroutine still has to build the query message.
-    BuildQuery,
-    /// The query is travelling to the resolver and back.
-    Exchange(DiscoveryDnsExchange),
-    /// `Complete` has already been returned.
-    #[default]
-    Done,
-}
+/// Exchanges one DNS MX question about `domain` with `resolver` (a
+/// `tcp://host:port` resolver or an RFC 8484 one) and returns the MX
+/// records, best first; empty when the response carries no MX answer.
+pub async fn discovery_dns_mx_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<Vec<MxRecord>, DiscoveryDnsMxError> {
+    let mut dns = DiscoveryDns::new(resolver);
 
-/// I/O-free coroutine that exchanges one DNS MX query/response pair
-/// with the resolver.
-#[derive(Debug)]
-pub struct DiscoveryDnsMx {
-    domain: String,
-    resolver: Url,
-    state: State,
-}
-
-impl DiscoveryDnsMx {
-    /// Returns a coroutine ready to build and emit a DNS MX query for
-    /// `domain` on the first [`resume`]. `resolver` is a
-    /// `tcp://host:port` DNS-over-TCP resolver or an RFC 8484
-    /// `https://…/dns-query` one.
-    ///
-    /// [`resume`]: DiscoveryDnsMx::resume
-    pub fn new(domain: impl ToString, resolver: Url) -> Self {
-        Self {
-            domain: domain.to_string(),
-            resolver,
-            state: State::BuildQuery,
+    let query = match dns.query(domain, QType::MX) {
+        Ok(query) => query,
+        Err(DnsQueryError::Name(err)) => {
+            return Err(DiscoveryDnsMxError::InvalidDomain(err, domain.to_string()));
         }
-    }
-}
+        Err(DnsQueryError::TooLarge(err)) => return Err(DiscoveryDnsMxError::QueryTooLarge(err)),
+    };
 
-impl DiscoveryCoroutine for DiscoveryDnsMx {
-    type Yield = DiscoveryYield;
-    type Return = Result<Vec<MxRecord>, DiscoveryDnsMxError>;
+    let response = dns.exchange(io, query).await;
+    dns.close(io).await;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match mem::take(&mut self.state) {
-            State::BuildQuery => {
-                let qname = match absolute_name(&self.domain).parse::<RevNameBuf>() {
-                    Ok(qname) => qname,
-                    Err(err) => {
-                        let domain = mem::take(&mut self.domain);
-                        return DiscoveryCoroutineState::Complete(Err(
-                            DiscoveryDnsMxError::InvalidDomain(err, domain),
-                        ));
-                    }
-                };
-
-                let mut buf = vec![0u8; DNS_QUERY_BUF_SIZE];
-                let mut compressor = NameCompressor::default();
-                let mut builder = MessageBuilder::new(
-                    &mut buf,
-                    &mut compressor,
-                    U16::new(1),
-                    *HeaderFlags::default().set_rd(true),
-                );
-
-                let q = Question {
-                    qname,
-                    qtype: QType::MX,
-                    qclass: QClass::IN,
-                };
-
-                if let Err(err) = builder.push_question(&q) {
-                    return DiscoveryCoroutineState::Complete(Err(
-                        DiscoveryDnsMxError::QueryTooLarge(err),
-                    ));
-                }
-
-                let message = builder.finish().as_bytes().to_vec();
-                let exchange = DiscoveryDnsExchange::new(message, self.resolver.clone());
-
-                self.state = State::Exchange(exchange);
-                self.resume(None)
-            }
-
-            State::Exchange(mut exchange) => match exchange.resume(arg) {
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Exchange(exchange);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(DiscoveryDnsExchangeError::Eof)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryDnsMxError::Eof))
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryDnsMxError::Exchange(err)))
-                }
-                DiscoveryCoroutineState::Complete(Ok(response)) => {
-                    let parser = match MessageParser::new(&response) {
-                        Ok(parser) => parser,
-                        Err(err) => {
-                            return DiscoveryCoroutineState::Complete(Err(
-                                DiscoveryDnsMxError::InvalidResponse(err.to_string()),
-                            ));
-                        }
-                    };
-
-                    let mut records: Vec<MxRecord> = Vec::new();
-
-                    for item in parser {
-                        let Ok(MessageItem::Answer(record)) = item else {
-                            continue;
-                        };
-
-                        let RecordData::Mx(mx) = record.rdata else {
-                            continue;
-                        };
-
-                        records.push(Record {
-                            rname: record.rname,
-                            rtype: record.rtype,
-                            rclass: record.rclass,
-                            ttl: record.ttl,
-                            rdata: mx,
-                        });
-                    }
-
-                    records.sort_by(|a, b| a.rdata.cmp(&b.rdata));
-
-                    DiscoveryCoroutineState::Complete(Ok(records))
-                }
-            },
-
-            State::Done => {
-                panic!("DiscoveryDnsMx::resume called after completion")
-            }
+    let response = match response {
+        Ok(response) => response,
+        Err(DiscoveryDnsExchangeError::Net(NetError::Eof)) => {
+            return Err(DiscoveryDnsMxError::Eof);
         }
+        Err(err) => return Err(DiscoveryDnsMxError::Exchange(err)),
+    };
+
+    let parser = MessageParser::new(&response)
+        .map_err(|err| DiscoveryDnsMxError::InvalidResponse(err.to_string()))?;
+
+    let owners = dns_answer_owners(&response, domain);
+    let mut records: Vec<MxRecord> = Vec::new();
+
+    for item in parser {
+        let Ok(MessageItem::Answer(record)) = item else {
+            continue;
+        };
+
+        let RecordData::Mx(mx) = record.rdata else {
+            continue;
+        };
+
+        if !owners.contains(&dns_name(&record.rname.to_name().to_string())) {
+            continue;
+        }
+
+        records.push(Record {
+            rname: record.rname,
+            rtype: record.rtype,
+            rclass: record.rclass,
+            ttl: record.ttl,
+            rdata: mx,
+        });
     }
+
+    records.sort_by(|a, b| a.rdata.cmp(&b.rdata));
+
+    Ok(records)
 }
 
 /// Returns the registrable domain of an MX target, per the Public

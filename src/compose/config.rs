@@ -7,11 +7,14 @@
 //! [`DiscoveryServiceConfig`] flatten each mechanism's native document into
 //! that shape.
 
+use core::fmt;
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_http::rfc3986::redact::HttpUrlLog;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -30,7 +33,10 @@ use crate::rfc6186::service::{DiscoverySrvReport, DiscoverySrvService};
 ///
 /// It serializes with its `source` and `trust` as strings and, when a
 /// fixed rule matched, the provider in a `provider` field of its own.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Its [`Debug`](fmt::Debug) shows the URLs through io-http's
+/// [`HttpUrlLog`] and the username redacted.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(
     into = "DiscoveryServiceConfigWire",
     try_from = "DiscoveryServiceConfigWire"
@@ -64,6 +70,22 @@ pub struct DiscoveryServiceConfig {
     ///
     /// Refs: <https://datatracker.ietf.org/doc/html/rfc6186#section-6>
     pub trust: DiscoveryConfigTrust,
+}
+
+impl fmt::Debug for DiscoveryServiceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let username = self.username.as_ref().map(|_| "[REDACTED]");
+
+        f.debug_struct("DiscoveryServiceConfig")
+            .field("service", &self.service)
+            .field("endpoint", &self.endpoint)
+            .field("username", &username)
+            .field("auth", &self.auth)
+            .field("source", &self.source)
+            .field("resolved", &self.resolved)
+            .field("trust", &self.trust)
+            .finish()
+    }
 }
 
 impl DiscoveryServiceConfig {
@@ -519,7 +541,10 @@ pub enum DiscoveryService {
 }
 
 /// Where to reach a service.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Its [`Debug`](fmt::Debug) shows an HTTP endpoint through io-http's
+/// [`HttpUrlLog`].
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DiscoveryEndpoint {
     /// Text protocol endpoint (IMAP, POP3, SMTP, ManageSieve).
@@ -533,6 +558,24 @@ pub enum DiscoveryEndpoint {
     },
     /// HTTP endpoint (JMAP, CalDAV, CardDAV, WebDAV, provider APIs).
     Http(String),
+}
+
+impl fmt::Debug for DiscoveryEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp {
+                host,
+                port,
+                security,
+            } => f
+                .debug_struct("Tcp")
+                .field("host", host)
+                .field("port", port)
+                .field("security", security)
+                .finish(),
+            Self::Http(url) => f.debug_tuple("Http").field(&HttpUrlLog(url)).finish(),
+        }
+    }
 }
 
 impl DiscoveryEndpoint {
@@ -580,7 +623,7 @@ impl DiscoveryEndpoint {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::{format, string::ToString, vec, vec::Vec};
 
     use serde_json::{Value, from_value, to_value};
 
@@ -934,6 +977,29 @@ mod tests {
         assert!(dav("http://dav.example.com/dav/").probe_urls().is_empty());
         assert_eq!(dav("https://dav.example.com/dav/").probe_urls().len(), 2);
     }
+
+    /// A config prints its URLs redacted and no username.
+    #[test]
+    fn the_debug_of_a_config_redacts_its_urls_and_username() {
+        let url = "https://dav.example.com/dav/?token=s3cr3t";
+        let mut config = DiscoveryServiceConfig::from_jmap(url, &[], DiscoveryConfigTrust::Domain);
+        config.username = Some("anna@example.org".to_string());
+        config.auth = vec![
+            DiscoveryAuthMethod::OauthIssuer("https://id.example.com/?k=s3cr3t".to_string()),
+            DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
+                authorization_endpoint: "https://id.example.com/auth?k=s3cr3t".to_string(),
+                token_endpoint: "https://id.example.com/token?k=s3cr3t".to_string(),
+                scope: None,
+                resource: Some("https://dav.example.com/?k=s3cr3t".to_string()),
+                scopes_supported: Vec::new(),
+            },
+        ];
+
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(!shown.contains("anna"), "{shown}");
+        assert!(shown.contains("dav.example.com"), "{shown}");
+    }
 }
 
 /// Transport security of a TCP service endpoint.
@@ -949,7 +1015,10 @@ pub enum DiscoverySecurity {
 }
 
 /// How a client can authenticate against a service.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Its [`Debug`](fmt::Debug) shows the URLs, the issuer and the
+/// resource included, through io-http's [`HttpUrlLog`].
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum DiscoveryAuthMethod {
     /// Username and password login (possibly an app password).
@@ -1000,6 +1069,53 @@ pub enum DiscoveryAuthMethod {
     OauthIssuer(String),
 }
 
+impl fmt::Debug for DiscoveryAuthMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password => f.write_str("Password"),
+            Self::Bearer => f.write_str("Bearer"),
+            Self::OauthAuthorizationCodeGrant {
+                authorization_endpoint,
+                token_endpoint,
+                scope,
+                resource: target,
+                scopes_supported,
+            } => f
+                .debug_struct("OauthAuthorizationCodeGrant")
+                .field(
+                    "authorization_endpoint",
+                    &HttpUrlLog(authorization_endpoint),
+                )
+                .field("token_endpoint", &HttpUrlLog(token_endpoint))
+                .field("scope", scope)
+                .field("resource", &target.as_deref().map(HttpUrlLog))
+                .field("scopes_supported", scopes_supported)
+                .finish(),
+            Self::OauthDeviceAuthorizationGrant {
+                device_authorization_endpoint,
+                token_endpoint,
+                scope,
+                resource: target,
+                scopes_supported,
+            } => f
+                .debug_struct("OauthDeviceAuthorizationGrant")
+                .field(
+                    "device_authorization_endpoint",
+                    &HttpUrlLog(device_authorization_endpoint),
+                )
+                .field("token_endpoint", &HttpUrlLog(token_endpoint))
+                .field("scope", scope)
+                .field("resource", &target.as_deref().map(HttpUrlLog))
+                .field("scopes_supported", scopes_supported)
+                .finish(),
+            Self::OauthIssuer(issuer) => f
+                .debug_tuple("OauthIssuer")
+                .field(&HttpUrlLog(issuer))
+                .finish(),
+        }
+    }
+}
+
 /// The mechanism that produced a config.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1028,6 +1144,12 @@ pub enum DiscoveryConfigSource {
 }
 
 /// What vouches that a config belongs to the address's domain.
+///
+/// A document is trusted as the origin it was asked of only when it
+/// came from that origin, over TLS: an autoconfig or PACC document a
+/// host fetched over a redirect it decided to follow to another origin
+/// (another scheme, host or port), or through a hop in clear, is
+/// [`Unauthenticated`](Self::Unauthenticated) whatever its source.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DiscoveryConfigTrust {
@@ -1037,8 +1159,8 @@ pub enum DiscoveryConfigTrust {
     Domain,
     /// A fixed third party, answering over TLS.
     ThirdParty,
-    /// Nothing: a DNS answer named the host, or an exchange ran in
-    /// clear.
+    /// Nothing: a DNS answer named the host, an exchange ran in clear,
+    /// or a redirect led to another origin.
     #[default]
     Unauthenticated,
 }

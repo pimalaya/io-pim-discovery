@@ -1,7 +1,7 @@
-//! # Combined RFC 8620 resolve coroutine
+//! # Combined RFC 8620 resolve
 //!
-//! [`DiscoveryJmapResolve`] turns a bare domain into a JMAP Session resource
-//! URL by chaining the two RFC 8620 §2.2 mechanisms:
+//! [`discovery_jmap_resolve`] turns a bare domain into a JMAP Session
+//! resource URL by chaining the two RFC 8620 §2.2 mechanisms:
 //!
 //! 1. An SRV lookup on `_jmap._tcp.<domain>`, picking the best record
 //!    to fix the origin host and port (the session is always HTTPS).
@@ -11,52 +11,71 @@
 //! When the domain publishes no SRV record it falls back to
 //! `https://<domain>:443/` and probes `.well-known/jmap` there. An
 //! origin whose redirect chain ends on neither a session object nor a
-//! challenged 401 means no JMAP service: the resolve completes with
+//! challenged 401 means no JMAP service: the resolve fails with
 //! [`DiscoveryJmapResolveError::NotFound`].
-//!
-//! Composing the DNS step (over the `tcp://` resolver) and the HTTPS
-//! well-known step in one coroutine works because every yield carries
-//! its endpoint URL: the std client routes each step through the
-//! matching stream in its [`DiscoveryStreamPool`].
-//!
-//! [`DiscoveryStreamPool`]: crate::shared::pool::DiscoveryStreamPool
 
-use core::mem;
+use core::fmt;
 
 use alloc::{
-    boxed::Box,
     format,
     string::{String, ToString},
 };
 
+use io_free::io::Io;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
 use thiserror::Error;
 use url::{Host, Url};
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-    rfc6186::srv::DiscoveryDnsSrv,
+    coroutine::DiscoveryIo,
+    rfc6186::srv::discovery_dns_srv_lookup,
     rfc8620::well_known::{
-        DiscoveryJmapSessionResource, DiscoveryJmapWellKnown, DiscoveryJmapWellKnownError,
+        DiscoveryJmapSessionResource, DiscoveryJmapWellKnownError, discovery_jmap_well_known_probe,
     },
 };
 
-/// Errors emitted by [`DiscoveryJmapResolve`].
-#[derive(Debug, Error)]
+/// Errors emitted by [`discovery_jmap_resolve`].
+///
+/// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
+/// URLs through io-http's [`HttpUrlLog`].
+#[derive(Error)]
 pub enum DiscoveryJmapResolveError {
     /// An error occurred during the `.well-known/jmap` probe step.
     #[error(transparent)]
     DiscoveryWellKnown(#[from] DiscoveryJmapWellKnownError),
     /// The domain or the SRV record yielded a host/port that is not a
     /// host name, or a URL that could not be parsed.
-    #[error("RFC 8620 resolve built an invalid origin URL `{0}`: {1}")]
+    #[error("RFC 8620 resolve built an invalid origin URL `{}`: {}", HttpUrlLog(.0), .1)]
     InvalidOrigin(String, #[source] url::ParseError),
     /// No JMAP session resource was found at the resolved origin.
-    #[error("RFC 8620 resolve found no JMAP session on `{0}`")]
+    #[error("RFC 8620 resolve found no JMAP session on `{}`", HttpUrlLog(.0.as_str()))]
     NotFound(Url),
 }
 
-/// The session resource found by a [`DiscoveryJmapResolve`].
+impl fmt::Debug for DiscoveryJmapResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DiscoveryWellKnown(err) => {
+                f.debug_tuple("DiscoveryWellKnown").field(err).finish()
+            }
+            Self::InvalidOrigin(raw, err) => f
+                .debug_tuple("InvalidOrigin")
+                .field(&HttpUrlLog(raw))
+                .field(err)
+                .finish(),
+            Self::NotFound(url) => f
+                .debug_tuple("NotFound")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+        }
+    }
+}
+
+/// The session resource found by [`discovery_jmap_resolve`].
+///
+/// Its derived [`Debug`](core::fmt::Debug) shows the session URL as the
+/// session resource's does, through io-http's `HttpUrlLog`.
 #[derive(Clone, Debug)]
 pub struct DiscoveryJmapResolveOutput {
     /// The JMAP Session resource.
@@ -65,125 +84,56 @@ pub struct DiscoveryJmapResolveOutput {
     pub srv: bool,
 }
 
-/// I/O-free `domain -> JMAP session resource` resolver.
-pub struct DiscoveryJmapResolve {
-    domain: String,
-    srv: bool,
-    state: State,
-}
+/// Resolves `domain` to its JMAP session resource, the SRV lookup
+/// asked of `resolver` (a `tcp://host:port` resolver or an RFC 8484
+/// one).
+///
+/// An unreachable resolver (mobile networks routinely block outbound
+/// DNS) does not fail the resolve: it proceeds as if no SRV record was
+/// published and probes `.well-known/jmap` on the domain itself, whose
+/// host the HTTP connection resolves through the system.
+pub async fn discovery_jmap_resolve<V: DiscoveryIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<DiscoveryJmapResolveOutput, DiscoveryJmapResolveError> {
+    let domain = domain.trim_matches('.');
+    let qname = format!("_jmap._tcp.{domain}");
 
-impl DiscoveryJmapResolve {
-    /// Builds a resolver for `domain`. `resolver` is the
-    /// `tcp://host:port` DNS-over-TCP resolver URL used for the SRV
-    /// lookup.
-    pub fn new(domain: impl AsRef<str>, resolver: Url) -> Self {
-        let domain = domain.as_ref().trim_matches('.').to_string();
-        let srv = DiscoveryDnsSrv::new(format!("_jmap._tcp.{domain}"), resolver);
-
-        Self {
-            domain,
-            srv: false,
-            state: State::Srv(Box::new(srv)),
+    let best = match discovery_dns_srv_lookup(io, resolver, &qname).await {
+        Ok(records) => records.into_iter().next().map(|record| {
+            let srv = record.rdata;
+            let host = srv.name.to_string().trim_end_matches('.').to_string();
+            (host, srv.port.get())
+        }),
+        Err(err) => {
+            debug!("skip failed SRV lookup, probe .well-known/jmap");
+            trace!("{err:?}");
+            None
         }
-    }
+    };
 
-    fn origin(&self, srv: Option<(String, u16)>) -> Result<Url, DiscoveryJmapResolveError> {
-        let (host, port) = srv.unwrap_or_else(|| (self.domain.clone(), 443));
+    let srv = best.is_some();
+    let origin = jmap_origin(domain, best)?;
 
-        // RFC 8620 §2.2: the session resource is always HTTPS,
-        // whatever the SRV record's port.
-        let raw = format!("https://{host}:{port}/");
-
-        if let Err(err) = Host::parse(&host) {
-            return Err(DiscoveryJmapResolveError::InvalidOrigin(raw, err));
-        }
-
-        Url::parse(&raw).map_err(|err| DiscoveryJmapResolveError::InvalidOrigin(raw, err))
-    }
-
-    fn probe(
-        &mut self,
-        srv: Option<(String, u16)>,
-    ) -> DiscoveryCoroutineState<
-        DiscoveryYield,
-        Result<DiscoveryJmapResolveOutput, DiscoveryJmapResolveError>,
-    > {
-        self.srv = srv.is_some();
-
-        let origin = match self.origin(srv) {
-            Ok(origin) => origin,
-            Err(err) => return DiscoveryCoroutineState::Complete(Err(err)),
-        };
-
-        let probe = Box::new(DiscoveryJmapWellKnown::new(origin.clone()));
-        self.state = State::DiscoveryWellKnown { probe, origin };
-        self.resume(None)
+    match discovery_jmap_well_known_probe(io, &origin).await? {
+        Some(session) => Ok(DiscoveryJmapResolveOutput { session, srv }),
+        None => Err(DiscoveryJmapResolveError::NotFound(origin)),
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryJmapResolve {
-    type Yield = DiscoveryYield;
-    type Return = Result<DiscoveryJmapResolveOutput, DiscoveryJmapResolveError>;
+/// The origin the SRV record `srv` names, or `https` on `domain`
+/// without one. RFC 8620 §2.2: the session resource is always HTTPS,
+/// whatever the SRV record's port.
+fn jmap_origin(domain: &str, srv: Option<(String, u16)>) -> Result<Url, DiscoveryJmapResolveError> {
+    let (host, port) = srv.unwrap_or_else(|| (domain.to_string(), 443));
+    let raw = format!("https://{host}:{port}/");
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match mem::take(&mut self.state) {
-            State::Srv(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    // Best record first (lowest priority, highest
-                    // weight), already sorted by the SRV coroutine.
-                    let best = records.into_iter().next().map(|record| {
-                        let srv = record.rdata;
-                        let host = srv.name.to_string().trim_end_matches('.').to_string();
-                        (host, srv.port.get())
-                    });
-                    self.probe(best)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Srv(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                // NOTE: an unreachable resolver (mobile networks
-                // routinely block outbound DNS) must not kill the
-                // resolve: proceed as if no SRV record was published
-                // and probe `.well-known/jmap` on the domain itself,
-                // whose HTTPS socket resolves through the OS.
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    debug!("skip failed SRV lookup, probe .well-known/jmap");
-                    trace!("{err:?}");
-                    self.probe(None)
-                }
-            },
-            State::DiscoveryWellKnown { mut probe, origin } => match probe.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(Some(session))) => {
-                    let srv = self.srv;
-                    let output = DiscoveryJmapResolveOutput { session, srv };
-                    DiscoveryCoroutineState::Complete(Ok(output))
-                }
-                DiscoveryCoroutineState::Complete(Ok(None)) => DiscoveryCoroutineState::Complete(
-                    Err(DiscoveryJmapResolveError::NotFound(origin)),
-                ),
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::DiscoveryWellKnown { probe, origin };
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(err.into()))
-                }
-            },
-            State::Done => panic!("DiscoveryJmapResolve::resume called after completion"),
-        }
+    if let Err(err) = Host::parse(&host) {
+        return Err(DiscoveryJmapResolveError::InvalidOrigin(raw, err));
     }
-}
 
-#[derive(Default)]
-enum State {
-    Srv(Box<DiscoveryDnsSrv>),
-    DiscoveryWellKnown {
-        probe: Box<DiscoveryJmapWellKnown>,
-        origin: Url,
-    },
-    #[default]
-    Done,
+    Url::parse(&raw).map_err(|err| DiscoveryJmapResolveError::InvalidOrigin(raw, err))
 }
 
 #[cfg(test)]
@@ -193,78 +143,52 @@ mod tests {
     use url::Url;
 
     use crate::{
-        coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-        rfc8620::resolve::{DiscoveryJmapResolve, DiscoveryJmapResolveOutput},
+        client::IO,
+        rfc8620::resolve::{DiscoveryJmapResolveOutput, discovery_jmap_resolve, jmap_origin},
+        script::*,
     };
 
-    /// A DNS-over-TCP answer: one SRV record naming `target` on port
-    /// 443, or no record.
-    fn srv_reply(target: Option<&str>) -> Vec<u8> {
-        let count = u8::from(target.is_some());
-        let mut message = vec![0, 1, 0x81, 0x80, 0, 0, 0, count, 0, 0, 0, 0];
+    /// A bare DNS answer: one SRV record naming `target` on port 443, or
+    /// no record.
+    fn srv_answer(target: Option<&str>) -> Vec<u8> {
+        let records: Vec<Vec<u8>> = target
+            .map(|target| {
+                let mut rdata = vec![0, 0, 0, 1, 0x01, 0xBB];
+                rdata.extend(dns_wire_name(target));
+                dns_record(33, &rdata)
+            })
+            .into_iter()
+            .collect();
 
-        if let Some(target) = target {
-            let mut rdata = vec![0, 0, 0, 1, 0x01, 0xBB];
-            for label in target.split('.') {
-                rdata.push(label.len() as u8);
-                rdata.extend(label.as_bytes());
-            }
-            rdata.push(0);
-
-            message.extend([0, 0, 33, 0, 1, 0, 0, 0, 60, 0, rdata.len() as u8]);
-            message.extend(rdata);
-        }
-
-        let mut reply = (message.len() as u16).to_be_bytes().to_vec();
-        reply.extend(message);
-        reply
+        dns_answer(&records)
     }
 
     /// Resolves JMAP on `example.com`, answering the SRV lookup with
     /// `srv` then the session probe with a challenged 401.
     fn resolve(srv: Vec<u8>) -> DiscoveryJmapResolveOutput {
         let resolver = Url::parse("tcp://1.1.1.1:53").unwrap();
-        let mut resolve = DiscoveryJmapResolve::new("example.com", resolver);
+        let challenge = send_with(401, &[("WWW-Authenticate", "Bearer")]);
+        let resolve = discovery_jmap_resolve(IO, &resolver, "example.com");
 
-        let challenge =
-            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n";
-        let mut replies = [srv.as_slice(), challenge.as_slice()].into_iter();
-        let mut arg = None;
-
-        loop {
-            match resolve.resume(arg.take()) {
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { .. }) => {}
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { .. }) => {
-                    arg = Some(replies.next().expect("a reply for every read"));
-                }
-                DiscoveryCoroutineState::Complete(res) => return res.unwrap(),
-            }
-        }
+        script(resolve, vec![dns(&srv), challenge]).output.unwrap()
     }
 
     #[test]
     fn a_domain_that_is_not_a_host_name_builds_no_origin() {
-        let resolver = Url::parse("tcp://1.1.1.1:53").unwrap();
-        let resolve = DiscoveryJmapResolve::new("example.org:8443/x?", resolver);
-
-        assert!(resolve.origin(None).is_err());
-        assert!(
-            resolve
-                .origin(Some(("jmap.example.net/x?".into(), 443)))
-                .is_err()
-        );
+        assert!(jmap_origin("example.org:8443/x?", None).is_err());
+        assert!(jmap_origin("example.org", Some(("jmap.example.net/x?".into(), 443))).is_err());
     }
 
     #[test]
     fn the_output_tells_whether_an_srv_record_named_the_origin() {
-        let output = resolve(srv_reply(None));
+        let output = resolve(srv_answer(None));
         assert_eq!(
             output.session.url.as_str(),
             "https://example.com/.well-known/jmap"
         );
         assert!(!output.srv);
 
-        let output = resolve(srv_reply(Some("jmap.example.net")));
+        let output = resolve(srv_answer(Some("jmap.example.net")));
         assert_eq!(
             output.session.url.as_str(),
             "https://jmap.example.net/.well-known/jmap"

@@ -1,11 +1,8 @@
 //! Plumbing shared across the discovery mechanisms: the DNS transport
-//! and record coroutines, the HTTP GET helper, the redirect walk and
-//! the std client's stream pool.
+//! and record lookups, the HTTP fetch and the redirect walk.
 
 pub mod dns;
 #[cfg(any(feature = "autoconfig", feature = "pacc"))]
 pub mod http;
-#[cfg(feature = "std")]
-pub mod pool;
 #[cfg(any(feature = "rfc6764", feature = "rfc8620"))]
 pub mod walk;

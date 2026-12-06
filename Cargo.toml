@@ -17,11 +17,10 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "rustls-ring"]
-client = ["dep:io-http", "io-http/client", "dep:url"]
-std = ["client", "dep:anyhow", "io-http/std", "dep:resolv-conf", "dep:ipconfig"]
-stream = ["std", "dep:pimalaya-stream"]
-cli = ["stream", "autoconfig", "pacc", "rfc6186", "rfc6764", "rfc8620", "rfc8414", "rfc9728", "dep:clap", "dep:simd-cpu", "pimalaya-cli/terminal"]
+default = ["client", "std"]
+client = ["dep:io-free", "dep:io-http", "io-http/client", "dep:url"]
+std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net", "dep:resolv-conf", "dep:ipconfig"]
+cli = ["std", "autoconfig", "pacc", "rfc6186", "rfc6764", "rfc8620", "rfc8414", "rfc9728", "dep:anyhow", "dep:clap", "dep:simd-cpu", "pimalaya-cli/terminal", "pimalaya-stream/rustls-ring"]
 autoconfig = ["client", "dep:domain", "dep:psl", "dep:serde", "dep:serde-xml-rs"]
 pacc = ["client", "dep:domain", "dep:psl", "dep:serde", "dep:serde_json", "dep:base64-codec", "dep:sha2", "dep:subtle"]
 rfc6186 = ["client", "dep:domain", "dep:psl", "dep:serde"]
@@ -29,10 +28,7 @@ rfc6764 = ["client", "dep:serde", "rfc6186"]
 rfc8414 = ["client", "dep:serde", "dep:serde_json", "url/serde"]
 rfc8620 = ["client", "dep:serde", "dep:serde_json", "rfc6186"]
 rfc9728 = ["client", "rfc8414"]
-rustls-ring = ["std", "stream", "pimalaya-stream/rustls-ring", "io-http/rustls-ring"]
-rustls-aws = ["std", "stream", "pimalaya-stream/rustls-aws", "io-http/rustls-aws"]
-native-tls = ["std", "stream", "pimalaya-stream/native-tls", "io-http/native-tls"]
-vendored = ["pimalaya-stream?/vendored", "io-http?/vendored"]
+vendored = ["pimalaya-stream?/vendored"]
 
 [profile.release]
 lto = "fat"
@@ -60,6 +56,7 @@ pimalaya-cli = { version = "0.6", default-features = false, features = ["build"]
 
 [dev-dependencies]
 env_logger = "0.11"
+pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"] }
 serde_json = "1"
 
 [dependencies]
@@ -67,11 +64,12 @@ anyhow = { version = "1", default-features = false, optional = true }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"], optional = true }
 clap = { version = "4.4", features = ["derive", "wrap_help"], optional = true }
 domain = { version = "=0.12.3", default-features = false, features = ["alloc", "unstable-new"], optional = true }
+io-free = { version = "0.1", default-features = false, optional = true }
 io-http = { version = "0.9", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 pimalaya-cli = { version = "0.6", default-features = false, optional = true }
+pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 psl = { version = "2", default-features = false, features = ["helpers"], optional = true }
-pimalaya-stream = { version = "0.4", default-features = false, features = ["std"], optional = true }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 serde-xml-rs = { version = "0.8", optional = true }
 serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }
@@ -79,10 +77,16 @@ sha2 = { version = "0.11", default-features = false, optional = true }
 simd-cpu = { version = "0.1", default-features = false, features = ["std"], optional = true }
 subtle = { version = "2", default-features = false, optional = true }
 thiserror = { version = "2", default-features = false }
-url = { version = "2.2", default-features = false, optional = true }
+url = { version = "2.5", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 resolv-conf = { version = "0.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 ipconfig = { version = "0.3", optional = true }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
+io-proxy = { git = "https://github.com/pimalaya/io-proxy", branch = "coroutine-v2" }
+pimalaya-stream = { git = "https://github.com/pimalaya/stream", branch = "coroutine-v2" }

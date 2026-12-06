@@ -1,7 +1,7 @@
-//! # PACC discovery coroutine
+//! # PACC discovery
 //!
-//! [`DiscoveryPacc`] performs the full PACC exchange defined by
-//! [draft-ietf-mailmaint-pacc-02] in three steps, in order:
+//! [`discovery_pacc_resolve`] performs the full PACC exchange defined
+//! by [draft-ietf-mailmaint-pacc-02] in three steps, in order:
 //!
 //! 1. HTTPS GET the well-known URL
 //!    `https://ua-auto-config.<domain>/.well-known/user-agent-configuration.json`
@@ -10,23 +10,17 @@
 //!    parsed as a `v=UAAC1; a=sha256; d=<base64>` tag set; the first
 //!    record whose decoded `d` digest constant-time matches a SHA-256
 //!    of the raw HTTP body wins.
-//! 3. Once a record matches, parse the raw bytes as JSON and yield
+//! 3. Once a record matches, parse the raw bytes as JSON and return
 //!    the resulting [`DiscoveryPaccConfig`].
 //!
 //! Per RFC 1035 §3.3.14 a TXT record is a sequence of length-prefixed
 //! character-strings. Long values get split across multiple
-//! character-strings; the coroutine concatenates them (no separator,
-//! per RFC 6376 §3.6.2.2 / RFC 7208 §3.3) before parsing.
-//!
-//! Each yielded event carries the [`Url`] of the endpoint the
-//! coroutine wants to talk to: the well-known PACC URL for the HTTPS
-//! fetch and a `tcp://host:port` resolver URL for the DNS digest
-//! lookup. The runtime is expected to maintain one stream per
-//! `(scheme, host, port)`.
+//! character-strings; the lookup concatenates them (no separator, per
+//! RFC 6376 §3.6.2.2 / RFC 7208 §3.3) before parsing.
 //!
 //! [draft-ietf-mailmaint-pacc-02]: https://datatracker.ietf.org/doc/html/draft-ietf-mailmaint-pacc-02
 
-use core::mem;
+use core::fmt;
 
 use alloc::{
     format, str,
@@ -35,6 +29,8 @@ use alloc::{
 };
 
 use base64_codec::codec::Base64Codec;
+use io_free::io::Io;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::trace;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -42,11 +38,11 @@ use thiserror::Error;
 use url::{Host, ParseError, Url};
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
+    coroutine::DiscoveryIo,
     pacc::config::DiscoveryPaccConfig,
     shared::{
-        dns::{DiscoveryDnsTxt, DiscoveryDnsTxtError},
-        http::{DiscoveryHttpGet, DiscoveryHttpGetError},
+        dns::{DiscoveryDnsTxtError, discovery_dns_txt_lookup},
+        http::{DiscoveryHttpGetError, discovery_http_get},
     },
 };
 
@@ -75,180 +71,143 @@ pub enum DiscoveryPaccError {
     Dns(#[from] DiscoveryDnsTxtError),
 }
 
-#[derive(Default)]
-enum State {
-    Get,
-    Verify,
-    #[default]
-    Done,
+/// The PACC document [`discovery_pacc_resolve`] verified.
+///
+/// Its [`Debug`](fmt::Debug) shows the URL through io-http's
+/// [`HttpUrlLog`].
+pub struct DiscoveryPaccOutput {
+    /// URL the document came from: the well-known URL, or the last
+    /// target of the redirects the host decided to follow.
+    pub url: Url,
+    /// The parsed document.
+    pub config: DiscoveryPaccConfig,
 }
 
-/// I/O-free coroutine that performs the full PACC discovery
-/// (fetch → digest verification → JSON parse) for a given domain.
-pub struct DiscoveryPacc {
-    state: State,
-    fetch: DiscoveryHttpGet,
-    verify: DiscoveryDnsTxt,
-    raw_body: Vec<u8>,
-}
-
-impl DiscoveryPacc {
-    /// Builds the well-known PACC URL for `domain`:
-    /// `https://ua-auto-config.<domain>/.well-known/user-agent-configuration.json`.
-    /// Fails on a domain that is not a host name.
-    pub fn url(domain: impl AsRef<str>) -> Result<Url, DiscoveryPaccError> {
-        let d = domain.as_ref().trim_matches('.');
-        let invalid = |err| DiscoveryPaccError::InvalidUrl(err, d.to_string());
-
-        let host = Host::parse(d).map_err(invalid)?;
-        let url =
-            format!("https://ua-auto-config.{host}/.well-known/user-agent-configuration.json");
-
-        Url::parse(&url).map_err(invalid)
-    }
-
-    /// Builds a discoverer for `domain`. The `resolver` URL must use
-    /// a `tcp://host:port` form and is yielded back by the inner DNS
-    /// coroutine on every `WantsRead` / `WantsWrite` so the runtime
-    /// can route the bytes to the correct stream.
-    pub fn new(domain: impl AsRef<str>, resolver: Url) -> Result<Self, DiscoveryPaccError> {
-        let url = Self::url(domain.as_ref())?;
-        let qname = format!("_ua-auto-config.{}", domain.as_ref().trim_matches('.'));
-
-        Ok(Self {
-            state: State::Get,
-            fetch: DiscoveryHttpGet::new(url),
-            verify: DiscoveryDnsTxt::new(qname, resolver),
-            raw_body: Vec::new(),
-        })
+impl fmt::Debug for DiscoveryPaccOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryPaccOutput")
+            .field("url", &HttpUrlLog(self.url.as_str()))
+            .field("config", &self.config)
+            .finish()
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryPacc {
-    type Yield = DiscoveryYield;
-    type Return = Result<DiscoveryPaccConfig, DiscoveryPaccError>;
+/// Builds the well-known PACC URL for `domain`:
+/// `https://ua-auto-config.<domain>/.well-known/user-agent-configuration.json`.
+/// Fails on a domain that is not a host name.
+pub fn discovery_pacc_url(domain: impl AsRef<str>) -> Result<Url, DiscoveryPaccError> {
+    let d = domain.as_ref().trim_matches('.');
+    let invalid = |err| DiscoveryPaccError::InvalidUrl(err, d.to_string());
 
-    fn resume(
-        &mut self,
-        mut arg: Option<&[u8]>,
-    ) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match mem::take(&mut self.state) {
-                State::Get => match self.fetch.resume(arg.take()) {
-                    DiscoveryCoroutineState::Yielded(y) => {
-                        self.state = State::Get;
-                        return DiscoveryCoroutineState::Yielded(y);
-                    }
-                    DiscoveryCoroutineState::Complete(Ok(bytes)) => {
-                        self.raw_body = bytes;
-                        self.state = State::Verify;
-                    }
-                    DiscoveryCoroutineState::Complete(Err(err)) => {
-                        return DiscoveryCoroutineState::Complete(Err(err.into()));
-                    }
-                },
-                State::Verify => match self.verify.resume(arg.take()) {
-                    DiscoveryCoroutineState::Yielded(y) => {
-                        self.state = State::Verify;
-                        return DiscoveryCoroutineState::Yielded(y);
-                    }
-                    DiscoveryCoroutineState::Complete(Err(err)) => {
-                        return DiscoveryCoroutineState::Complete(Err(err.into()));
-                    }
-                    DiscoveryCoroutineState::Complete(Ok(records)) => {
-                        for record in records {
-                            let mut config = Vec::new();
+    let host = Host::parse(d).map_err(invalid)?;
+    let url = format!("https://ua-auto-config.{host}/.well-known/user-agent-configuration.json");
 
-                            for data in record.rdata.iter() {
-                                config.extend_from_slice(&data.octets);
-                            }
+    Url::parse(&url).map_err(invalid)
+}
 
-                            let Ok(config) = str::from_utf8(&config) else {
-                                trace!("invalid UTF-8 TXT record, skip");
-                                continue;
-                            };
+/// Runs the full PACC discovery for `domain` (fetch, digest
+/// verification against `resolver`, a `tcp://host:port` resolver or an
+/// RFC 8484 one, then JSON parse), naming the URL the document came
+/// from: a redirect is followed only when the host decides to, as
+/// [`discovery_http_get`] says.
+///
+/// The base64 codec decodes leniently and never fails, so a digest it
+/// does not read clean is refused; one of the wrong length fails the
+/// comparison.
+pub async fn discovery_pacc_resolve<V: DiscoveryIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<DiscoveryPaccOutput, DiscoveryPaccError> {
+    let url = discovery_pacc_url(domain)?;
+    let qname = format!("_ua-auto-config.{}", domain.trim_matches('.'));
 
-                            let mut v = None;
-                            let mut a = None;
-                            let mut d = None;
+    let fetched = discovery_http_get(io, &url).await?;
+    let raw_body = fetched.body;
+    let records = discovery_dns_txt_lookup(io, resolver, &qname).await?;
 
-                            for tag in config.split(';') {
-                                let Some((name, val)) = tag.split_once('=') else {
-                                    continue;
-                                };
+    for record in records {
+        let mut config = Vec::new();
 
-                                match name.trim() {
-                                    n if n.eq_ignore_ascii_case("v") => v = Some(val.trim()),
-                                    n if n.eq_ignore_ascii_case("a") => a = Some(val.trim()),
-                                    n if n.eq_ignore_ascii_case("d") => d = Some(val.trim()),
-                                    _ => continue,
-                                }
-                            }
+        for data in record.rdata.iter() {
+            config.extend_from_slice(&data.octets);
+        }
 
-                            let (Some(v), Some(a), Some(d)) = (v, a, d) else {
-                                trace!("missing v, a or d in TXT record, skip");
-                                continue;
-                            };
+        let Ok(config) = str::from_utf8(&config) else {
+            trace!("invalid UTF-8 TXT record, skip");
+            continue;
+        };
 
-                            if !v.eq_ignore_ascii_case("UAAC1") {
-                                trace!("invalid `v`: expect `UAAC1` got `{v}`, skip");
-                                continue;
-                            }
+        let mut v = None;
+        let mut a = None;
+        let mut d = None;
 
-                            if !a.eq_ignore_ascii_case("sha256") {
-                                trace!("invalid `a`: expect `sha256` got `{a}`, skip");
-                                continue;
-                            }
+        for tag in config.split(';') {
+            let Some((name, val)) = tag.split_once('=') else {
+                continue;
+            };
 
-                            // NOTE: the codec decodes leniently and never
-                            // fails, so a digest not read clean is refused
-                            // here; a wrong length fails the comparison.
-                            let mut expected_digest = Vec::new();
-                            let codec = Base64Codec::default();
-
-                            if !codec.decode_vec(d.as_bytes(), &mut expected_digest) {
-                                trace!("invalid base64 digest `{d}`, skip");
-                                continue;
-                            }
-
-                            trace!("expected digest: {expected_digest:x?}");
-
-                            let actual_digest = Sha256::digest(&self.raw_body);
-                            trace!("actual digest: {actual_digest:x?}");
-
-                            if !bool::from(expected_digest.ct_eq(&actual_digest)) {
-                                trace!("digest mismatch, skip");
-                                continue;
-                            }
-
-                            return match serde_json::from_slice(&self.raw_body) {
-                                Ok(config) => DiscoveryCoroutineState::Complete(Ok(config)),
-                                Err(err) => DiscoveryCoroutineState::Complete(Err(
-                                    DiscoveryPaccError::Json(err),
-                                )),
-                            };
-                        }
-
-                        return DiscoveryCoroutineState::Complete(Err(
-                            DiscoveryPaccError::NoValidTxtRecord,
-                        ));
-                    }
-                },
-                State::Done => panic!("DiscoveryPacc::resume called after completion"),
+            match name.trim() {
+                n if n.eq_ignore_ascii_case("v") => v = Some(val.trim()),
+                n if n.eq_ignore_ascii_case("a") => a = Some(val.trim()),
+                n if n.eq_ignore_ascii_case("d") => d = Some(val.trim()),
+                _ => continue,
             }
         }
+
+        let (Some(v), Some(a), Some(d)) = (v, a, d) else {
+            trace!("missing v, a or d in TXT record, skip");
+            continue;
+        };
+
+        if !v.eq_ignore_ascii_case("UAAC1") {
+            trace!("invalid `v`: expect `UAAC1` got `{v}`, skip");
+            continue;
+        }
+
+        if !a.eq_ignore_ascii_case("sha256") {
+            trace!("invalid `a`: expect `sha256` got `{a}`, skip");
+            continue;
+        }
+
+        let mut expected_digest = Vec::new();
+        let codec = Base64Codec::default();
+
+        if !codec.decode_vec(d.as_bytes(), &mut expected_digest) {
+            trace!("invalid base64 digest `{d}`, skip");
+            continue;
+        }
+
+        trace!("expected digest: {expected_digest:x?}");
+
+        let actual_digest = Sha256::digest(&raw_body);
+        trace!("actual digest: {actual_digest:x?}");
+
+        if !bool::from(expected_digest.ct_eq(&actual_digest)) {
+            trace!("digest mismatch, skip");
+            continue;
+        }
+
+        let config = serde_json::from_slice(&raw_body).map_err(DiscoveryPaccError::Json)?;
+
+        return Ok(DiscoveryPaccOutput {
+            url: fetched.url,
+            config,
+        });
     }
+
+    Err(DiscoveryPaccError::NoValidTxtRecord)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::pacc::discover::DiscoveryPacc;
+    use crate::pacc::discover::discovery_pacc_url;
 
     #[test]
     fn a_domain_that_is_not_a_host_name_builds_no_url() {
-        assert!(DiscoveryPacc::url("example.org:8443/x?").is_err());
+        assert!(discovery_pacc_url("example.org:8443/x?").is_err());
 
-        let url = DiscoveryPacc::url("example.org.").unwrap();
+        let url = discovery_pacc_url("example.org.").unwrap();
         assert_eq!(
             url.as_str(),
             "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json"

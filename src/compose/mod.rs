@@ -7,9 +7,9 @@
 //! one deduplicated config list in [`collect`]. Consumers orchestrate
 //! the bricks however they want (typically in parallel, each on its
 //! own transport); [`client`] is the std-blocking reference
-//! orchestrator backing the CLI (stream feature).
+//! orchestrator, generic over the client trait pair (std feature).
 
-#[cfg(feature = "stream")]
+#[cfg(feature = "std")]
 pub mod client;
 pub mod collect;
 pub mod providers;

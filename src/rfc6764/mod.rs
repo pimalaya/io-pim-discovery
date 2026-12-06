@@ -5,8 +5,8 @@
 //! together or separately. This module exposes all three: SRV lookups
 //! ([`discover`]), the TXT `path` lookup ([`txt`]) and the
 //! `.well-known` probe ([`well_known`]), the [`context`] check that a
-//! candidate URL leads to a DAV server, plus a [`resolve`] coroutine
-//! that chains them into a single `domain -> context root` walk.
+//! candidate URL leads to a DAV server, plus [`resolve`], which chains
+//! them into a single `domain -> context root` walk.
 //!
 //! [`context`]: crate::rfc6764::context
 //! [`discover`]: crate::rfc6764::discover
@@ -14,8 +14,6 @@
 //! [`well_known`]: crate::rfc6764::well_known
 //! [`resolve`]: crate::rfc6764::resolve
 
-#[cfg(feature = "std")]
-pub mod client;
 pub mod context;
 pub mod discover;
 pub mod resolve;

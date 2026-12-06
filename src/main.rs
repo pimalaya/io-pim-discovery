@@ -10,6 +10,12 @@
 //! live in the library's cli module, this binary only wires them to the
 //! clap parser, the logger and the printer.
 //!
+//! The binary is an io-free application: each mechanism runs on a host
+//! of its own (the library's cli::host module), pimalaya-stream's
+//! `NetHost` with io-http's layer on it, never on the library's std
+//! client. The `cli` feature enables pimalaya-stream's `rustls-ring`
+//! provider; another provider is enabled on pimalaya-stream beside it.
+//!
 //! A command line clap refuses exits 2, a failure prints the failure
 //! object and exits 1.
 
@@ -35,9 +41,10 @@ use pimalaya_cli::{
 use pimalaya_stream::tls::{Rustls, RustlsCrypto, Tls, TlsProvider, TlsServer};
 use simd_cpu::SimdCpu;
 
+/// Installs the detected CPU token first, so that every base64 codec
+/// built afterwards (the PACC digest, io-http) runs it, the portable
+/// baseline when none is; then parses, runs and reports.
 fn main() {
-    // NOTE: every base64 codec built afterwards (the PACC digest, io-http)
-    // runs the installed CPU token, the portable baseline when none is.
     let _ = SimdCpu::install_detected();
 
     let cli = parse::<Cli>();

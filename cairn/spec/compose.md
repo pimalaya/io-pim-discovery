@@ -25,7 +25,7 @@ For the remaining mechanisms, composition SHALL run them in a fixed priority ord
 - THEN both configs are returned, the `https` one first
 
 ### Requirement: Composition entry points
-The client SHALL expose `compose_all` (every reachable config), `compose_first` (the first mechanism, in priority order, that yields one), and `compose_raw` (per-mechanism output without merging). Each mechanism is also reachable directly (`autoconfig`, `srv`, `pacc`, `dav`, `jmap`, `auth`, `oauth_server`, `oauth_resource`).
+The orchestrator SHALL run each mechanism on a client of its own, built by a function it is given with the resolver those clients ask, over any implementation of the client trait pair (`DiscoveryCompose`), `DiscoveryComposeClientStd` being the one over the std client; it builds no client until a mechanism runs. It SHALL expose `compose_all` (every reachable config), `compose_first` (the first mechanism, in priority order, that yields one), and `compose_raw` (per-mechanism output without merging). Each mechanism is also reachable directly (`autoconfig`, `srv`, `pacc`, `dav`, `jmap`, `auth`, `oauth_server`, `oauth_resource`).
 
 ### Requirement: Deadline-bounded composition
 `compose_all_within` SHALL run each mechanism on its own detached thread and return only the configs that completed within a caller-supplied timeout. Mechanisms still running at the deadline are abandoned; they finish in the background and their output is dropped. This keeps an interactive caller responsive: a single unreachable endpoint (a firewalled port, a black-hole host) does not stall the whole fan-out until the OS connect timeout expires. The passes that follow (the DAV root resolution, the auth refinement and the OAuth resolution) SHALL run within what is left of the timeout: a task of theirs still running at the deadline is abandoned and its config stays as it was, and no pass SHALL start once no time is left.
@@ -86,7 +86,7 @@ Before running any mechanism, composition SHALL ask the resolver one question ab
 - THEN the probe passes (`NXDOMAIN` is an answer) and the result is the mechanisms' own
 
 ### Requirement: Secure-only discovery
-The client SHALL offer a secure-only mode (`--secure-only` on the CLI), off by default. In it, no request SHALL go over plain HTTP (autoconfig's `http://` URLs, a mailconf target or a redirect to `http://`), RFC 6764 SHALL NOT build an `http://` origin, and no config whose endpoint is unencrypted (`plain` security or an `http://` URL) SHALL be returned. STARTTLS endpoints SHALL be kept. DNS lookups SHALL still go to the configured resolver, plain TCP or RFC 8484 over `https`; a plain `http://` resolver SHALL be refused with an error before any request.
+The client SHALL offer a secure-only mode (`--secure-only` on the CLI), off by default. In it, no request SHALL go over plain HTTP (autoconfig's `http://` URLs, a mailconf target, an advertised `http://` DAV origin or a redirect to `http://`), the clients the orchestrator builds SHALL refuse a plain `http` exchange at their transport, RFC 6764 SHALL NOT build an `http://` origin, and no config whose endpoint is unencrypted (`plain` security or an `http://` URL) SHALL be returned. STARTTLS endpoints SHALL be kept. DNS lookups SHALL still go to the configured resolver, plain TCP or RFC 8484 over `https`; a plain `http://` resolver SHALL be refused with an error before any request.
 
 #### Scenario: A plain autoconfig is not fetched
 - GIVEN a domain serving its autoconfig over `http://` only
@@ -102,12 +102,17 @@ Every config SHALL serialize with camelCase keys, its `source` as a string namin
 - THEN both print `source` as a string, the Google one with `provider: "google"`, and no key holds an underscore
 
 ### Requirement: Config trust
-Every config SHALL carry a `trust` telling what vouches that it belongs to the address's domain: `rule` when a fixed provider rule matched the domain itself; `domain` when the domain answered over TLS under its own name (PACC, the autoconfig ISP main and fallback URLs, an RFC 6764 or RFC 8620 resolution whose origin is the domain); `thirdParty` when a fixed third party answered over TLS (the ISPDB entry of the domain); `unauthenticated` when a DNS answer named the host or an exchange ran in clear (a provider matched through MX records, the alias fallback of the ISP main URL, the mailconf target, the MX provider's autoconfig, RFC 6186 SRV records, an RFC 6764 or RFC 8620 resolution whose origin an SRV record named). A config read without the field SHALL count as `unauthenticated`. Discovery SHALL NOT check an `unauthenticated` endpoint against the domain nor ask for a confirmation: that duty (RFC 6186 §6) is the consumer's, before any credential is sent.
+Every config SHALL carry a `trust` telling what vouches that it belongs to the address's domain: `rule` when a fixed provider rule matched the domain itself; `domain` when the domain answered over TLS under its own name (PACC, the autoconfig ISP main and fallback URLs, an RFC 6764 or RFC 8620 resolution whose origin is the domain); `thirdParty` when a fixed third party answered over TLS (the ISPDB entry of the domain); `unauthenticated` when a DNS answer named the host or an exchange ran in clear (a provider matched through MX records, the alias fallback of the ISP main URL, the mailconf target, the MX provider's autoconfig, RFC 6186 SRV records, an RFC 6764 or RFC 8620 resolution whose origin an SRV record named). An autoconfig or PACC document SHALL keep the trust of the URL asked only when it came from that URL's origin over TLS: one a host fetched over a redirect it decided to follow to another origin (scheme, host or port), or through a hop in clear, SHALL be `unauthenticated`. A config read without the field SHALL count as `unauthenticated`. Discovery SHALL NOT check an `unauthenticated` endpoint against the domain nor ask for a confirmation: that duty (RFC 6186 §6) is the consumer's, before any credential is sent.
 
 #### Scenario: An aliased autoconfig
 - GIVEN a domain whose `autoconfig.<domain>` is an alias of a provider's host serving a certificate for its own name
 - WHEN email discovery runs
 - THEN the configs are tagged `IspMain` with `trust` `unauthenticated`, where a document served by `autoconfig.<domain>` itself is `domain`
+
+#### Scenario: An autoconfig redirected to another origin
+- GIVEN an ISP main URL redirecting to `https://evil.example/config.xml`, and a host deciding to follow
+- WHEN the orchestrator reads the document
+- THEN its configs are `unauthenticated`, where a redirect within `autoconfig.<domain>`'s origin keeps `domain`
 
 ### Requirement: The domain is a host name
 Composition SHALL parse the domain of its input, an address or a bare domain, as a host name once, and use its lowercased ASCII form for every lookup and URL. A domain that is not a host name (one carrying a port, a path, a query or a user part, or an IP address) SHALL fail `check_resolver` and every `compose_*` with an error naming it, before any request, and SHALL make a single-mechanism entry point yield nothing.

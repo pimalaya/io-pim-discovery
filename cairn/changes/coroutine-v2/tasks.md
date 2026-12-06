@@ -25,7 +25,7 @@ change: coroutine-v2
 - [x] Review nits: `DiscoveryClientStd`'s `Debug` comment, `DiscoveryCliCompose`, `DiscoveryComposeError`, `DiscoveryCompose::from_fn(resolver, new_client)` (no throwaway client)
 - [ ] Owner: the DNS-over-TCP connect waits `NetHost`'s global connect timeout (60 s) where master's `tcp` factory waited 10 s; a per-profile connect timeout needs a change in pimalaya-stream
 - [ ] Owner: `DiscoveryAutoconfig` and `DiscoveryPaccConfig` keep their derived `Debug`, which prints the URLs of the documents (OAuth endpoints, PACC protocol URLs) raw; `DiscoveryIspOutput` and `DiscoveryPaccOutput` print them through it
-- [ ] Fold the delta into the spec, log, `status: landed` (controller)
+- [x] Fold the delta into the spec, log, `status: landed` (controller)
 - [ ] Consumers: the Android app and the Linux client (proposal, Consumers)
 
 ## Tests renamed or removed

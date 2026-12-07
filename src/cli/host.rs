@@ -168,6 +168,7 @@ impl DiscoveryClient for DiscoveryCliHost {
 #[cfg(test)]
 mod tests {
     use std::{
+        error::Error,
         io::{Read, Write},
         net::TcpListener,
         string::ToString,
@@ -234,7 +235,8 @@ mod tests {
         let err = compose.check_resolver("anna@example.org").unwrap_err();
         let elapsed = started.elapsed();
 
-        assert!(err.to_string().contains("did not answer"), "{err}");
+        let cause = err.source().map(ToString::to_string).unwrap_or_default();
+        assert!(cause.contains("did not answer"), "{err:?}");
         assert!(elapsed >= DISCOVERY_DNS_READ_TIMEOUT, "{elapsed:?}");
         assert!(elapsed < DISCOVERY_DNS_READ_TIMEOUT * 2, "{elapsed:?}");
     }

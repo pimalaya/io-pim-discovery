@@ -39,6 +39,7 @@ use std::{
 #[cfg(feature = "rfc8414")]
 use alloc::collections::BTreeMap;
 use alloc::{
+    boxed::Box,
     collections::BTreeSet,
     format,
     string::{String, ToString},
@@ -71,7 +72,9 @@ use crate::rfc8414::DiscoveryOauthServerMetadata;
 #[cfg(feature = "rfc9728")]
 use crate::rfc9728::DiscoveryOauthResourceMetadata;
 use crate::{
-    client::{DiscoveryClient, DiscoveryClientStd, DiscoveryClientStdOptions},
+    client::{
+        DiscoveryClient, DiscoveryClientError, DiscoveryClientStd, DiscoveryClientStdOptions,
+    },
     compose::{
         collect::DiscoveryConfigCollector,
         config::{DiscoveryConfigTrust, DiscoveryService, DiscoveryServiceConfig},
@@ -90,13 +93,23 @@ pub enum DiscoveryComposeError {
     InvalidDomain(String),
     /// Secure-only mode refuses a resolver reached over plain HTTP.
     PlainResolver(Url),
-    /// The resolver did not answer, or answered with a failure: every
-    /// DNS-backed mechanism would come back empty.
+    /// The resolver answered with a failure code, or gave no answer
+    /// within the deadline: every DNS-backed mechanism would come back
+    /// empty.
     Resolver {
         /// The resolver asked.
         resolver: Url,
         /// Why it cannot be used.
         reason: String,
+    },
+    /// The probe of the resolver failed (no answer, a connection
+    /// refused or closed): every DNS-backed mechanism would come back
+    /// empty. The failure is the error's source.
+    ResolverFailed {
+        /// The resolver asked.
+        resolver: Url,
+        /// The probe's failure.
+        source: Box<DiscoveryClientError>,
     },
 }
 
@@ -117,11 +130,23 @@ impl fmt::Display for DiscoveryComposeError {
                 "DNS resolver `{}` cannot be used: {reason}",
                 HttpUrlLog(resolver.as_str())
             ),
+            Self::ResolverFailed { resolver, .. } => write!(
+                f,
+                "DNS resolver `{}` cannot be used",
+                HttpUrlLog(resolver.as_str())
+            ),
         }
     }
 }
 
-impl Error for DiscoveryComposeError {}
+impl Error for DiscoveryComposeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ResolverFailed { source, .. } => Some(&**source),
+            _ => None,
+        }
+    }
+}
 
 impl fmt::Debug for DiscoveryComposeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -136,6 +161,11 @@ impl fmt::Debug for DiscoveryComposeError {
                 .debug_struct("Resolver")
                 .field("resolver", &HttpUrlLog(resolver.as_str()))
                 .field("reason", reason)
+                .finish(),
+            Self::ResolverFailed { resolver, source } => f
+                .debug_struct("ResolverFailed")
+                .field("resolver", &HttpUrlLog(resolver.as_str()))
+                .field("source", source)
                 .finish(),
         }
     }
@@ -283,17 +313,19 @@ impl<C: DiscoveryClient + 'static> DiscoveryCompose<C> {
             return Err(DiscoveryComposeError::PlainResolver(self.resolver.clone()));
         }
 
-        let failed = |reason: String| DiscoveryComposeError::Resolver {
-            resolver: self.resolver.clone(),
-            reason,
-        };
-
+        let resolver = self.resolver.clone();
         let domain = domain_part(input)?;
 
         match self.client().dns_probe(&domain) {
             Ok(rcode) if rcode.is_answer() => Ok(()),
-            Ok(rcode) => Err(failed(format!("answered {}", rcode.name()))),
-            Err(err) => Err(failed(err.to_string())),
+            Ok(rcode) => Err(DiscoveryComposeError::Resolver {
+                resolver,
+                reason: format!("answered {}", rcode.name()),
+            }),
+            Err(source) => Err(DiscoveryComposeError::ResolverFailed {
+                resolver,
+                source: Box::new(source),
+            }),
         }
     }
 
@@ -1800,6 +1832,23 @@ mod tests {
         assert!(!outputs[0][0].resolved);
     }
 
+    /// The network failure under a resolver that cannot be reached is
+    /// kept in the error's source chain.
+    #[test]
+    fn a_resolver_failure_keeps_its_network_cause() {
+        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
+        let err = client.check_resolver("contact@example.org").unwrap_err();
+
+        let mut source = err.source();
+        let mut net = false;
+        while let Some(cause) = source {
+            net |= cause.downcast_ref::<io_free::net::NetError>().is_some();
+            source = cause.source();
+        }
+
+        assert!(net, "{err:?}");
+    }
+
     /// Even a fixed-provider address fails: a partial answer would hide
     /// the failure.
     #[test]
@@ -1809,7 +1858,7 @@ mod tests {
         for email in ["vous@gmail.com", "contact@example.org"] {
             let err = client.compose_raw(email, BTreeSet::new()).unwrap_err();
             assert!(
-                matches!(err, DiscoveryComposeError::Resolver { .. }),
+                matches!(err, DiscoveryComposeError::ResolverFailed { .. }),
                 "{err}"
             );
         }
@@ -1820,7 +1869,8 @@ mod tests {
                 Duration::from_secs(30),
             )
             .unwrap_err();
-        assert!(err.to_string().contains("did not answer"), "{err}");
+        let cause = err.source().map(ToString::to_string).unwrap_or_default();
+        assert!(cause.contains("did not answer"), "{err:?}");
     }
 
     /// Against a host that accepts and says nothing for three seconds.

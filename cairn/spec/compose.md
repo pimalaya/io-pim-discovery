@@ -73,12 +73,17 @@ The service kinds SHALL include the providers' own APIs: `gmail` (Gmail API), `g
 - THEN `msgraphCalendar` and `msgraphContacts` are offered
 
 ### Requirement: Resolver failures are errors
-Before running any mechanism, composition SHALL ask the resolver one question about the address's domain (`check_resolver`). An answer with response code `NOERROR` or `NXDOMAIN` SHALL let discovery proceed; no answer, an unparseable answer or any other response code SHALL fail discovery with an error naming the resolver, instead of an empty or partial list. `compose_all_within` SHALL bound the probe by its deadline. Failures of a single mechanism SHALL still be skipped.
+Before running any mechanism, composition SHALL ask the resolver one question about the address's domain (`check_resolver`). An answer with response code `NOERROR` or `NXDOMAIN` SHALL let discovery proceed; no answer, an unparseable answer or any other response code SHALL fail discovery with an error naming the resolver, instead of an empty or partial list. A failed probe SHALL keep the probe's error as the error's source, so the network failure under it stays reachable through the source chain; a response code SHALL be named in the message. `compose_all_within` SHALL bound the probe by its deadline. Failures of a single mechanism SHALL still be skipped.
 
 #### Scenario: An unreachable resolver
 - GIVEN a resolver that refuses connections
 - WHEN `compose_raw` runs for any address, `gmail.com` included
 - THEN it returns an error naming the resolver, not a list
+
+#### Scenario: A refused resolver keeps its cause
+- GIVEN a resolver that refuses connections
+- WHEN `check_resolver` runs
+- THEN the error names the resolver and its source chain reaches the network failure
 
 #### Scenario: A domain that does not exist
 - GIVEN a working resolver

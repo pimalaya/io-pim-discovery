@@ -40,12 +40,9 @@
 //! [`NetHost`]: pimalaya_stream::net::NetHost
 //! [`HttpLayer`]: io_http::layer::HttpLayer
 
-use core::{error::Error, fmt, future::Future};
 #[cfg(feature = "std")]
-use core::{
-    pin::{Pin, pin},
-    time::Duration,
-};
+use core::pin::{Pin, pin};
+use core::{error::Error, fmt, future::Future, time::Duration};
 
 #[allow(unused_imports)]
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -77,9 +74,9 @@ use crate::autoconfig::{
     mailconf::{DiscoveryMailconfError, discovery_mailconf_lookup},
     mx::{DiscoveryDnsMxError, MxRecord, discovery_dns_mx_lookup},
 };
-use crate::coroutine::Discovery;
 #[cfg(feature = "std")]
-use crate::coroutine::{DiscoveryOutput, DiscoveryYield};
+use crate::coroutine::DiscoveryOutput;
+use crate::coroutine::{Discovery, DiscoveryYield};
 #[cfg(feature = "pacc")]
 use crate::pacc::discover::{DiscoveryPaccError, DiscoveryPaccOutput, discovery_pacc_resolve};
 #[cfg(feature = "rfc6186")]
@@ -1121,10 +1118,13 @@ fn net<O>(
 
 /// How long the connect and each write answering `request` wait at
 /// most: `dns_timeout`, or `timeout` without one, for a network request,
-/// which outside io-http's layer is a DNS-over-TCP one, and `timeout`
-/// for any other.
-#[cfg(feature = "std")]
-pub(crate) fn discovery_request_timeout(
+/// and `timeout` for any other.
+///
+/// A host answering the HTTP exchanges with io-http's layer sees a
+/// network request only for a DNS-over-TCP lookup, whose resolver
+/// answers in milliseconds or not at all, so it takes the DNS deadline
+/// while the HTTP exchanges keep theirs.
+pub fn discovery_request_timeout(
     request: &DiscoveryYield,
     timeout: Option<Duration>,
     dns_timeout: Option<Duration>,

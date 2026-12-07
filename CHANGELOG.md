@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Made `client::discovery_request_timeout` public and available under `client` alone, so that a host of its own gives each request the connect and write deadline the std client gives it: the DNS deadline for a network request, a DNS-over-TCP lookup outside io-http's layer, and the HTTP deadline for any other.
+
 ### Changed
 
 - **BREAKING**: Ported the crate onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, ..)` bounded by the requests it asks, in place of `DiscoveryCoroutine::resume` with the `WantsRead` and `WantsWrite` yields carrying an endpoint URL: a DNS lookup asks io-free's network requests (connect, read, write, close) for a `tcp://host:port` resolver, with the RFC 1035 length framing read to its exact length, or io-http's `HttpSend` for an RFC 8484 `https://` resolver (`DiscoveryDnsIo`); an HTTP probe asks `HttpSend` and `HttpRedirectDecide` (`DiscoveryHttpIo`). The `coroutine` module now holds the `Discovery` vocabulary (io-free's network group, `HttpSend`, `HttpRedirectDecide`) and those bounds; `DiscoveryCoroutine`, `DiscoveryCoroutineState` and the old `DiscoveryYield` are gone (`DiscoveryYield` is now the vocabulary's request sum).

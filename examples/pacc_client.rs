@@ -1,3 +1,5 @@
+//! # PACC client
+//!
 //! Drives [`DiscoveryClientStd`] end-to-end: the client opens its HTTPS
 //! and DNS connections as the lookups need them; the caller only
 //! configures the resolver (and optionally the TLS of the options).
@@ -10,7 +12,7 @@
 
 use std::env;
 
-use io_pim_discovery::client::{DiscoveryClient, DiscoveryClientStd};
+use io_pim_discovery::client::{DiscoveryClient, std::DiscoveryClientStd};
 use url::Url;
 
 fn main() {

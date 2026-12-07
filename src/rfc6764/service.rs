@@ -1,3 +1,5 @@
+//! # DAV services
+//!
 //! CalDAV/CardDAV service model: the [`DiscoveryDavService`] selector
 //! and the [`DiscoveryWebdavSrvReport`] the RFC 6764 SRV coroutines produce.
 

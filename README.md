@@ -5,7 +5,7 @@ PIM discovery CLI and client library for Rust
 This project is composed of 3 feature-gated layers:
 
 - Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole discovery logic, usable anywhere, and the `DiscoveryClient` trait pair an application implements on its own host (`client` feature, plus one feature per mechanism, each implying `client`)
-- Mid-level **client**, based on coroutines: `DiscoveryClientStd`, standard and blocking, over pimalaya-stream's `NetHost` and io-http's layer, and the parallel compose orchestrator (`std` feature; the application enables a TLS provider on pimalaya-stream)
+- Mid-level **client**, based on coroutines: `DiscoveryClientStd`, standard and blocking, over pimalaya-stream's `NetHost` and io-http's layer, and the parallel compose orchestrator (`std` feature, its runtime-free options behind `connect`; the application enables a TLS provider on pimalaya-stream)
 - High-level **CLI**, an application running the orchestrator on hosts of its own (`cli` feature)
 
 ## Table of contents

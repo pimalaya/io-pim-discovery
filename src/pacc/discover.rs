@@ -231,19 +231,3 @@ pub async fn discovery_pacc_resolve<V: DiscoveryIo>(
 
     Err(DiscoveryPaccError::NoValidTxtRecord)
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::pacc::discover::discovery_pacc_url;
-
-    #[test]
-    fn a_domain_that_is_not_a_host_name_builds_no_url() {
-        assert!(discovery_pacc_url("example.org:8443/x?").is_err());
-
-        let url = discovery_pacc_url("example.org.").unwrap();
-        assert_eq!(
-            url.as_str(),
-            "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json"
-        );
-    }
-}

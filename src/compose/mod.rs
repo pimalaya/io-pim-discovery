@@ -1,3 +1,5 @@
+//! # Compose
+//!
 //! Composes service configs from a single email address.
 //!
 //! The module exposes bricks, not a fixed pipeline: the per-mechanism

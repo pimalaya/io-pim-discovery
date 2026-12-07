@@ -31,6 +31,50 @@ pub struct DiscoveryAutoconfig {
     pub oauth2: Option<DiscoveryOAuth2Config>,
 }
 
+impl fmt::Display for DiscoveryAutoconfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let p = &self.email_provider;
+
+        match (&p.display_name, &p.display_short_name) {
+            (Some(n), Some(s)) => writeln!(f, "{n} ({s})")?,
+            (Some(n), None) | (None, Some(n)) => writeln!(f, "{n}")?,
+            (None, None) => writeln!(f, "{}", p.id)?,
+        }
+
+        if !p.domain.is_empty() {
+            writeln!(f, "{}", p.domain.join(", "))?;
+        }
+
+        if !p.incoming_server.is_empty() {
+            writeln!(f, "\nIncoming")?;
+            for s in &p.incoming_server {
+                writeln!(f, "  {s}")?;
+            }
+        }
+
+        if !p.outgoing_server.is_empty() {
+            writeln!(f, "\nOutgoing")?;
+            for s in &p.outgoing_server {
+                writeln!(f, "  {s}")?;
+            }
+        }
+
+        if let Some(o) = &self.oauth2 {
+            writeln!(f, "\nOAuth2")?;
+            writeln!(f, "{o}")?;
+        }
+
+        if !p.documentation.is_empty() {
+            writeln!(f, "\nDocumentation")?;
+            for d in &p.documentation {
+                writeln!(f, "  {d}")?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Email provider descriptor (`<emailProvider>`).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +122,53 @@ pub struct DiscoveryServer {
     pub authentication: Vec<DiscoveryAuthenticationType>,
     /// POP3-specific settings; present only when `type` is `pop3`.
     pub pop3: Option<DiscoveryPop3Config>,
+}
+
+impl fmt::Display for DiscoveryServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let type_label = match self.r#type {
+            DiscoveryServerType::Imap => "imap",
+            DiscoveryServerType::Pop3 => "pop3",
+            DiscoveryServerType::Smtp => "smtp",
+            DiscoveryServerType::Unknown => "?",
+        };
+        write!(
+            f,
+            "{type_label:6}{}",
+            self.hostname.as_deref().unwrap_or("?")
+        )?;
+        if let Some(port) = self.port {
+            write!(f, ":{port}")?;
+        }
+        if let Some(sec) = &self.socket_type {
+            let label = match sec {
+                DiscoverySecurityType::Plain => "Plain",
+                DiscoverySecurityType::Starttls => "STARTTLS",
+                DiscoverySecurityType::Tls => "SSL",
+                DiscoverySecurityType::Unknown => "?",
+            };
+            write!(f, " ({label})")?;
+        }
+
+        let mut first = true;
+        for auth in &self.authentication {
+            f.write_str(if first { " " } else { ", " })?;
+            first = false;
+            f.write_str(match auth {
+                DiscoveryAuthenticationType::PasswordCleartext => "password-cleartext",
+                DiscoveryAuthenticationType::PasswordEncrypted => "password-encrypted",
+                DiscoveryAuthenticationType::Ntlm => "NTLM",
+                DiscoveryAuthenticationType::GsApi => "GSSAPI",
+                DiscoveryAuthenticationType::ClientIPAddress => "client-IP-address",
+                DiscoveryAuthenticationType::TlsClientCert => "TLS-client-cert",
+                DiscoveryAuthenticationType::OAuth2 => "OAuth2",
+                DiscoveryAuthenticationType::None => "none",
+                DiscoveryAuthenticationType::Unknown => "?",
+            })?;
+        }
+
+        Ok(())
+    }
 }
 
 /// Mail protocol used by a server entry.
@@ -181,6 +272,19 @@ pub struct DiscoveryDocumentation {
     pub descriptions: Vec<DiscoveryDescription>,
 }
 
+impl fmt::Display for DiscoveryDocumentation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.descriptions.first() {
+            Some(DiscoveryDescription {
+                lang: Some(lang),
+                text,
+            }) => write!(f, "{} ({lang}: {text})", self.url),
+            Some(DiscoveryDescription { lang: None, text }) => write!(f, "{} {text}", self.url),
+            None => write!(f, "{}", self.url),
+        }
+    }
+}
+
 /// Localised text description of a documentation link (`<descr>`).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,110 +311,6 @@ pub struct DiscoveryOAuth2Config {
     /// Token endpoint URL.
     #[serde(alias = "tokenURL")]
     pub token_url: String,
-}
-
-impl fmt::Display for DiscoveryAutoconfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let p = &self.email_provider;
-
-        match (&p.display_name, &p.display_short_name) {
-            (Some(n), Some(s)) => writeln!(f, "{n} ({s})")?,
-            (Some(n), None) | (None, Some(n)) => writeln!(f, "{n}")?,
-            (None, None) => writeln!(f, "{}", p.id)?,
-        }
-
-        if !p.domain.is_empty() {
-            writeln!(f, "{}", p.domain.join(", "))?;
-        }
-
-        if !p.incoming_server.is_empty() {
-            writeln!(f, "\nIncoming")?;
-            for s in &p.incoming_server {
-                writeln!(f, "  {s}")?;
-            }
-        }
-
-        if !p.outgoing_server.is_empty() {
-            writeln!(f, "\nOutgoing")?;
-            for s in &p.outgoing_server {
-                writeln!(f, "  {s}")?;
-            }
-        }
-
-        if let Some(o) = &self.oauth2 {
-            writeln!(f, "\nOAuth2")?;
-            writeln!(f, "{o}")?;
-        }
-
-        if !p.documentation.is_empty() {
-            writeln!(f, "\nDocumentation")?;
-            for d in &p.documentation {
-                writeln!(f, "  {d}")?;
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl fmt::Display for DiscoveryServer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let type_label = match self.r#type {
-            DiscoveryServerType::Imap => "imap",
-            DiscoveryServerType::Pop3 => "pop3",
-            DiscoveryServerType::Smtp => "smtp",
-            DiscoveryServerType::Unknown => "?",
-        };
-        write!(
-            f,
-            "{type_label:6}{}",
-            self.hostname.as_deref().unwrap_or("?")
-        )?;
-        if let Some(port) = self.port {
-            write!(f, ":{port}")?;
-        }
-        if let Some(sec) = &self.socket_type {
-            let label = match sec {
-                DiscoverySecurityType::Plain => "Plain",
-                DiscoverySecurityType::Starttls => "STARTTLS",
-                DiscoverySecurityType::Tls => "SSL",
-                DiscoverySecurityType::Unknown => "?",
-            };
-            write!(f, " ({label})")?;
-        }
-
-        let mut first = true;
-        for auth in &self.authentication {
-            f.write_str(if first { " " } else { ", " })?;
-            first = false;
-            f.write_str(match auth {
-                DiscoveryAuthenticationType::PasswordCleartext => "password-cleartext",
-                DiscoveryAuthenticationType::PasswordEncrypted => "password-encrypted",
-                DiscoveryAuthenticationType::Ntlm => "NTLM",
-                DiscoveryAuthenticationType::GsApi => "GSSAPI",
-                DiscoveryAuthenticationType::ClientIPAddress => "client-IP-address",
-                DiscoveryAuthenticationType::TlsClientCert => "TLS-client-cert",
-                DiscoveryAuthenticationType::OAuth2 => "OAuth2",
-                DiscoveryAuthenticationType::None => "none",
-                DiscoveryAuthenticationType::Unknown => "?",
-            })?;
-        }
-
-        Ok(())
-    }
-}
-
-impl fmt::Display for DiscoveryDocumentation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.descriptions.first() {
-            Some(DiscoveryDescription {
-                lang: Some(lang),
-                text,
-            }) => write!(f, "{} ({lang}: {text})", self.url),
-            Some(DiscoveryDescription { lang: None, text }) => write!(f, "{} {text}", self.url),
-            None => write!(f, "{}", self.url),
-        }
-    }
 }
 
 impl fmt::Display for DiscoveryOAuth2Config {
@@ -366,250 +366,5 @@ mod text_enum {
             Vec::<Text<T>>::deserialize(deserializer)
                 .map(|v| v.into_iter().map(|t| t.text).collect())
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::autoconfig::config::*;
-
-    const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<clientConfig version="1.1">
-  <emailProvider id="example.com">
-    <domain>example.com</domain>
-    <domain>example.org</domain>
-    <displayName>Example Mail</displayName>
-    <displayShortName>Example</displayShortName>
-    <incomingServer type="imap">
-      <hostname>imap.example.com</hostname>
-      <port>993</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>OAuth2</authentication>
-      <authentication>password-cleartext</authentication>
-    </incomingServer>
-    <incomingServer type="pop3">
-      <hostname>pop.example.com</hostname>
-      <port>995</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-encrypted</authentication>
-      <pop3>
-        <leaveMessagesOnServer>true</leaveMessagesOnServer>
-        <downloadOnBiff>true</downloadOnBiff>
-        <daysToLeaveMessagesOnServer>14</daysToLeaveMessagesOnServer>
-        <checkInterval minutes="10"/>
-      </pop3>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>smtp.example.com</hostname>
-      <port>587</port>
-      <socketType>STARTTLS</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-cleartext</authentication>
-    </outgoingServer>
-    <documentation url="https://example.com/help">
-      <descr lang="en">English help</descr>
-      <descr lang="fr">Aide en français</descr>
-    </documentation>
-  </emailProvider>
-  <oAuth2>
-    <issuer>example.com</issuer>
-    <scope>https://mail.example.com/</scope>
-    <authURL>https://example.com/oauth2/auth</authURL>
-    <tokenURL>https://example.com/oauth2/token</tokenURL>
-  </oAuth2>
-</clientConfig>
-"#;
-
-    #[test]
-    fn parses_full_clientconfig() {
-        let cfg: DiscoveryAutoconfig =
-            serde_xml_rs::from_str(SAMPLE).expect("autoconfig XML should deserialize");
-
-        assert_eq!(cfg.version, "1.1");
-
-        let p = &cfg.email_provider;
-        assert_eq!(p.id, "example.com");
-        assert_eq!(p.domain, vec!["example.com", "example.org"]);
-        assert_eq!(p.display_name.as_deref(), Some("Example Mail"));
-        assert_eq!(p.display_short_name.as_deref(), Some("Example"));
-
-        assert_eq!(p.incoming_server.len(), 2);
-
-        let imap = &p.incoming_server[0];
-        assert!(matches!(imap.r#type, DiscoveryServerType::Imap));
-        assert_eq!(imap.hostname.as_deref(), Some("imap.example.com"));
-        assert_eq!(imap.port, Some(993));
-        assert!(matches!(imap.socket_type, Some(DiscoverySecurityType::Tls)));
-        assert_eq!(imap.username.as_deref(), Some("%EMAILADDRESS%"));
-        assert_eq!(imap.authentication.len(), 2);
-        assert!(matches!(
-            imap.authentication[0],
-            DiscoveryAuthenticationType::OAuth2
-        ));
-        assert!(matches!(
-            imap.authentication[1],
-            DiscoveryAuthenticationType::PasswordCleartext
-        ));
-        assert!(imap.pop3.is_none());
-
-        let pop = &p.incoming_server[1];
-        assert!(matches!(pop.r#type, DiscoveryServerType::Pop3));
-        assert!(matches!(pop.socket_type, Some(DiscoverySecurityType::Tls)));
-        assert!(matches!(
-            pop.authentication[0],
-            DiscoveryAuthenticationType::PasswordEncrypted
-        ));
-        let pop_cfg = pop.pop3.as_ref().expect("pop3 block");
-        assert_eq!(pop_cfg.leave_messages_on_server, Some(true));
-        assert_eq!(pop_cfg.download_on_biff, Some(true));
-        assert_eq!(pop_cfg.days_to_leave_messages_on_server, Some(14));
-        assert_eq!(
-            pop_cfg.check_interval.as_ref().and_then(|c| c.minutes),
-            Some(10)
-        );
-
-        assert_eq!(p.outgoing_server.len(), 1);
-        let smtp = &p.outgoing_server[0];
-        assert!(matches!(smtp.r#type, DiscoveryServerType::Smtp));
-        assert!(matches!(
-            smtp.socket_type,
-            Some(DiscoverySecurityType::Starttls)
-        ));
-
-        assert_eq!(p.documentation.len(), 1);
-        let doc = &p.documentation[0];
-        assert_eq!(doc.url, "https://example.com/help");
-        assert_eq!(doc.descriptions.len(), 2);
-        assert_eq!(doc.descriptions[0].lang.as_deref(), Some("en"));
-        assert_eq!(doc.descriptions[0].text, "English help");
-        assert_eq!(doc.descriptions[1].lang.as_deref(), Some("fr"));
-        assert_eq!(doc.descriptions[1].text, "Aide en français");
-
-        let oauth = cfg.oauth2.as_ref().expect("oauth2 block");
-        assert_eq!(oauth.issuer, "example.com");
-        assert_eq!(oauth.scope, "https://mail.example.com/");
-        assert_eq!(oauth.auth_url, "https://example.com/oauth2/auth");
-        assert_eq!(oauth.token_url, "https://example.com/oauth2/token");
-    }
-
-    // NOTE: minimal real-world shape: single IMAP + SMTP, no
-    // documentation, no OAuth2. Catches regressions where optional
-    // sections silently require defaulted structure.
-    #[test]
-    fn parses_minimal_clientconfig() {
-        let xml = r#"<?xml version="1.0"?>
-<clientConfig version="1.1">
-  <emailProvider id="posteo.de">
-    <domain>posteo.de</domain>
-    <displayName>Posteo</displayName>
-    <displayShortName>Posteo</displayShortName>
-    <incomingServer type="imap">
-      <hostname>posteo.de</hostname>
-      <port>993</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-cleartext</authentication>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>posteo.de</hostname>
-      <port>465</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-cleartext</authentication>
-    </outgoingServer>
-  </emailProvider>
-</clientConfig>
-"#;
-
-        let cfg: DiscoveryAutoconfig = serde_xml_rs::from_str(xml).unwrap();
-        assert!(cfg.oauth2.is_none());
-        assert!(cfg.email_provider.documentation.is_empty());
-        assert_eq!(cfg.email_provider.incoming_server.len(), 1);
-        assert_eq!(cfg.email_provider.outgoing_server.len(), 1);
-    }
-
-    // NOTE: lowercase variant identifiers (no SSL/STARTTLS aliases)
-    // must still work via `rename_all = "camelCase"`.
-    #[test]
-    fn accepts_camelcase_variants() {
-        let xml = r#"<?xml version="1.0"?>
-<clientConfig version="1.1">
-  <emailProvider id="x">
-    <domain>x</domain>
-    <incomingServer type="imap">
-      <hostname>imap.x</hostname>
-      <port>143</port>
-      <socketType>starttls</socketType>
-      <authentication>none</authentication>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>smtp.x</hostname>
-      <port>25</port>
-      <socketType>plain</socketType>
-      <authentication>none</authentication>
-    </outgoingServer>
-  </emailProvider>
-</clientConfig>
-"#;
-
-        let cfg: DiscoveryAutoconfig = serde_xml_rs::from_str(xml).unwrap();
-        assert!(matches!(
-            cfg.email_provider.incoming_server[0].socket_type,
-            Some(DiscoverySecurityType::Starttls)
-        ));
-        assert!(matches!(
-            cfg.email_provider.outgoing_server[0].socket_type,
-            Some(DiscoverySecurityType::Plain)
-        ));
-        assert!(matches!(
-            cfg.email_provider.incoming_server[0].authentication[0],
-            DiscoveryAuthenticationType::None
-        ));
-    }
-
-    #[test]
-    fn unknown_values_do_not_reject_the_document() {
-        let xml = r#"<?xml version="1.0"?>
-<clientConfig version="1.1">
-  <emailProvider id="x">
-    <domain>x</domain>
-    <incomingServer type="exchange">
-      <hostname>ews.x</hostname>
-    </incomingServer>
-    <incomingServer type="imap">
-      <hostname>imap.x</hostname>
-      <socketType>SSL</socketType>
-      <authentication>GSSAPI</authentication>
-      <authentication>plain</authentication>
-      <authentication>secure</authentication>
-      <authentication>passkey</authentication>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>smtp.x</hostname>
-      <socketType>quic</socketType>
-    </outgoingServer>
-  </emailProvider>
-</clientConfig>
-"#;
-
-        let cfg: DiscoveryAutoconfig = serde_xml_rs::from_str(xml).unwrap();
-        let incoming = &cfg.email_provider.incoming_server;
-
-        assert!(matches!(incoming[0].r#type, DiscoveryServerType::Unknown));
-        assert!(matches!(
-            incoming[1].authentication[..],
-            [
-                DiscoveryAuthenticationType::GsApi,
-                DiscoveryAuthenticationType::PasswordCleartext,
-                DiscoveryAuthenticationType::PasswordEncrypted,
-                DiscoveryAuthenticationType::Unknown,
-            ]
-        ));
-        assert!(matches!(
-            cfg.email_provider.outgoing_server[0].socket_type,
-            Some(DiscoverySecurityType::Unknown)
-        ));
     }
 }

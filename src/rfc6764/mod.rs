@@ -1,3 +1,5 @@
+//! # RFC 6764
+//!
 //! RFC 6764 CalDAV/CardDAV service discovery.
 //!
 //! RFC 6764 locates CalDAV/CardDAV services through DNS SRV records

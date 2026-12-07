@@ -33,9 +33,6 @@ use crate::{
     },
 };
 
-/// Owned DNS MX answer record returned by [`discovery_dns_mx_lookup`].
-pub type MxRecord = Record<RevNameBuf, Mx<NameBuf>>;
-
 /// Errors that can occur during a single DNS MX exchange.
 #[derive(Debug)]
 pub enum DiscoveryDnsMxError {
@@ -76,6 +73,9 @@ impl Error for DiscoveryDnsMxError {
         }
     }
 }
+
+/// Owned DNS MX answer record returned by [`discovery_dns_mx_lookup`].
+pub type MxRecord = Record<RevNameBuf, Mx<NameBuf>>;
 
 /// Exchanges one DNS MX question about `domain` with `resolver` (a
 /// `tcp://host:port` resolver or an RFC 8484 one) and returns the MX
@@ -149,22 +149,4 @@ pub async fn discovery_dns_mx_lookup<V: DiscoveryDnsIo>(
 pub fn mx_base_domain(target: &str) -> Option<String> {
     let target = target.trim_end_matches('.').to_ascii_lowercase();
     psl::domain_str(&target).map(ToString::to_string)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::autoconfig::mx::*;
-
-    #[test]
-    fn mx_base_domain_stops_at_the_registrable_domain() {
-        assert_eq!(
-            mx_base_domain("migadu-48722629.mx.flatmail.com."),
-            Some("flatmail.com".to_string())
-        );
-        assert_eq!(
-            mx_base_domain("MX1.Example.CO.UK"),
-            Some("example.co.uk".to_string())
-        );
-        assert_eq!(mx_base_domain("co.uk."), None);
-    }
 }

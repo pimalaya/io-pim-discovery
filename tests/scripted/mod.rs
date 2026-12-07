@@ -1,19 +1,16 @@
-//! A scripted host for tests, of the shape the HTTP crates of the family
-//! share, plus the network requests of DNS over TCP: each request the
-//! coroutine asks is answered with the next canned reply of its kind,
-//! and kept for the test to look at.
+//! # Scripted host
 //!
-//! A connect, a write and a close are answered on their own (a fresh
-//! handle, success) unless a failure is scripted for them; a read takes
-//! the next [`Reply::Read`], [`Reply::Dns`] or [`Reply::ReadFail`], an
-//! exchange the next
-//! [`Reply::Send`], and a redirect to decide the next [`Reply::Decide`],
-//! or what the coroutine proposed when the next reply is of another
-//! kind, as io-http's layer answers it.
+//! A host running discovery coroutines with no socket: each request is
+//! answered with the next canned reply of its kind and kept for the test.
+//!
+//! A connect, a write and a close succeed on their own unless a failure
+//! is scripted; a read takes the next [`Reply::Read`], [`Reply::Dns`] or
+//! [`Reply::ReadFail`], an exchange the next [`Reply::Send`], a redirect
+//! the next [`Reply::Decide`] or else the coroutine's proposal.
+
+#![allow(dead_code)]
 
 use core::{future::Future, pin::pin};
-
-use alloc::{string::String, vec::Vec};
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffers},
@@ -24,11 +21,10 @@ use io_http::{
     coroutine::{HttpRedirectDecideParams, HttpRedirectDecision, HttpSendError},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
-
-use crate::coroutine::{Discovery, DiscoveryOutput, DiscoveryYield};
+use io_pim_discovery::coroutine::{Discovery, DiscoveryOutput, DiscoveryYield};
 
 /// A canned reply of the script.
-pub(crate) enum Reply {
+pub enum Reply {
     /// The reply to the next exchange.
     Send(Result<HttpResponse, HttpSendError>),
     /// The host's decision on the next redirect.
@@ -47,7 +43,7 @@ pub(crate) enum Reply {
 }
 
 /// What a scripted run gave.
-pub(crate) struct Run<T> {
+pub struct Run<T> {
     /// The output of the coroutine.
     pub output: T,
     /// The requests the coroutine asked, in order.
@@ -117,7 +113,7 @@ impl<T> Run<T> {
 
 /// Runs `coroutine` against `replies`, then checks every reply was
 /// asked.
-pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<Reply>) -> Run<F::Output> {
+pub fn script<F: Future>(coroutine: F, replies: Vec<Reply>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let mut buffers = ReadBuffers::new(64, 1024 * 1024);
     let mut pump = Pump::<Discovery, _, _>::new(coroutine, &mut buffers);
@@ -212,28 +208,28 @@ pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<Reply>) -> Run<F::Out
 }
 
 /// A reply to `HttpSend`: a response of `status` carrying `body`.
-pub(crate) fn send(status: u16, body: &[u8]) -> Reply {
+pub fn send(status: u16, body: &[u8]) -> Reply {
     Reply::Send(Ok(response(status, &[], body)))
 }
 
 /// A reply to `HttpSend`: a 200 carrying `body`.
-pub(crate) fn ok(body: &[u8]) -> Reply {
+pub fn ok(body: &[u8]) -> Reply {
     send(200, body)
 }
 
 /// A reply to `HttpSend`: a response of `status` carrying `headers` and
 /// no body.
-pub(crate) fn send_with(status: u16, headers: &[(&str, &str)]) -> Reply {
+pub fn send_with(status: u16, headers: &[(&str, &str)]) -> Reply {
     Reply::Send(Ok(response(status, headers, b"")))
 }
 
 /// A reply to `HttpSend`: the host failed it.
-pub(crate) fn fail(err: HttpSendError) -> Reply {
+pub fn fail(err: HttpSendError) -> Reply {
     Reply::Send(Err(err))
 }
 
 /// A reply to `HttpRedirectDecide`: the host decided `decision`.
-pub(crate) fn decide(decision: HttpRedirectDecision) -> Reply {
+pub fn decide(decision: HttpRedirectDecision) -> Reply {
     Reply::Decide(decision)
 }
 
@@ -253,7 +249,7 @@ fn last_query(asked: &[DiscoveryYield], handle: Handle) -> &[u8] {
 }
 
 /// The DNS `message` framed with its RFC 1035 §4.2.2 length.
-pub(crate) fn dns_frame(message: &[u8]) -> Vec<u8> {
+pub fn dns_frame(message: &[u8]) -> Vec<u8> {
     let mut framed = (message.len() as u16).to_be_bytes().to_vec();
     framed.extend_from_slice(message);
     framed
@@ -262,7 +258,7 @@ pub(crate) fn dns_frame(message: &[u8]) -> Vec<u8> {
 /// The bare DNS `message` (a header and its records, no question
 /// section) as the answer to the bare `query`: its id, one question,
 /// the question of `query`.
-pub(crate) fn dns_stamp(query: &[u8], message: &[u8]) -> Vec<u8> {
+pub fn dns_stamp(query: &[u8], message: &[u8]) -> Vec<u8> {
     let mut stamped = query[..2].to_vec();
     stamped.extend_from_slice(&message[2..4]);
     stamped.extend_from_slice(&[0, 1]);
@@ -274,19 +270,19 @@ pub(crate) fn dns_stamp(query: &[u8], message: &[u8]) -> Vec<u8> {
 
 /// A reply to a read: the bare DNS `message` answering the last query
 /// written, as [`Reply::Dns`] says.
-pub(crate) fn dns(message: &[u8]) -> Reply {
+pub fn dns(message: &[u8]) -> Reply {
     Reply::Dns(message.to_vec())
 }
 
 /// A reply to a read: the bare DNS `message` as is, framed.
-pub(crate) fn dns_raw(message: &[u8]) -> Reply {
+pub fn dns_raw(message: &[u8]) -> Reply {
     Reply::Read(dns_frame(message))
 }
 
 /// An answer record of type `rtype` carrying `rdata`, owned by the name
 /// asked (a pointer to the question, which [`dns_stamp`] puts at offset
 /// 12), class IN, TTL 60.
-pub(crate) fn dns_record(rtype: u16, rdata: &[u8]) -> Vec<u8> {
+pub fn dns_record(rtype: u16, rdata: &[u8]) -> Vec<u8> {
     let mut record = vec![0xC0, 0x0C];
     record.extend_from_slice(&rtype.to_be_bytes());
     record.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
@@ -297,7 +293,7 @@ pub(crate) fn dns_record(rtype: u16, rdata: &[u8]) -> Vec<u8> {
 
 /// A bare DNS message with no question section carrying `records` in
 /// its answer section, `NOERROR`.
-pub(crate) fn dns_answer(records: &[Vec<u8>]) -> Vec<u8> {
+pub fn dns_answer(records: &[Vec<u8>]) -> Vec<u8> {
     let mut message = dns_header(0);
     message[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
 
@@ -310,7 +306,7 @@ pub(crate) fn dns_answer(records: &[Vec<u8>]) -> Vec<u8> {
 
 /// The wire form of the DNS name `name`, each label behind its length,
 /// ended by the root.
-pub(crate) fn dns_wire_name(name: &str) -> Vec<u8> {
+pub fn dns_wire_name(name: &str) -> Vec<u8> {
     let mut wire = Vec::new();
 
     for label in name.trim_end_matches('.').split('.') {
@@ -323,18 +319,18 @@ pub(crate) fn dns_wire_name(name: &str) -> Vec<u8> {
 }
 
 /// A reply to a read: the end of the stream.
-pub(crate) fn eof() -> Reply {
+pub fn eof() -> Reply {
     Reply::Read(Vec::new())
 }
 
 /// A bare DNS message holding only its header: id 1, a response with
 /// recursion, `rcode`, no question, no record.
-pub(crate) fn dns_header(rcode: u8) -> Vec<u8> {
+pub fn dns_header(rcode: u8) -> Vec<u8> {
     vec![0, 1, 0x81, 0x80 | rcode, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
 /// A response of `status` carrying `headers` and `body`.
-pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+pub fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
     HttpResponse {
         status: HttpStatusCode(status),
         version: "HTTP/1.1".into(),
@@ -347,7 +343,7 @@ pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Ht
 }
 
 /// The wire bytes of `request`, as HTTP/1.1 writes them.
-pub(crate) fn wire(request: &HttpRequest) -> String {
+pub fn wire(request: &HttpRequest) -> String {
     let bytes = request.to_http_11_vec().expect("serialisable request");
     String::from_utf8_lossy(&bytes).into_owned()
 }

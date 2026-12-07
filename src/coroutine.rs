@@ -26,12 +26,25 @@
 //! [`DISCOVERY_MAX_REDIRECTS`] redirects at most, never from `https` to
 //! `http` nor to any other scheme: those end the probe without asking.
 
+#[cfg(any(
+    feature = "autoconfig",
+    feature = "pacc",
+    feature = "rfc6764",
+    feature = "rfc8414",
+    feature = "rfc8620"
+))]
+pub(crate) mod redirect;
+
 use io_free::{
     net::{NetClose, NetConnect, NetRead, NetWrite},
     vocab,
     vocab::Yields,
 };
 use io_http::coroutine::{HttpRedirectDecide, HttpSend};
+
+/// How many redirects a discovery probe follows at most, whatever its
+/// host decides.
+pub const DISCOVERY_MAX_REDIRECTS: usize = 5;
 
 vocab! {
     Discovery, DiscoveryYield, DiscoveryOutput {
@@ -68,25 +81,3 @@ impl<V> DiscoveryHttpIo for V where V: Yields<HttpSend> + Yields<HttpRedirectDec
 pub trait DiscoveryIo: DiscoveryDnsIo + DiscoveryHttpIo {}
 
 impl<V> DiscoveryIo for V where V: DiscoveryDnsIo + DiscoveryHttpIo {}
-
-/// How many redirects a discovery probe follows at most, whatever its
-/// host decides.
-pub const DISCOVERY_MAX_REDIRECTS: usize = 5;
-
-#[cfg(any(
-    feature = "autoconfig",
-    feature = "pacc",
-    feature = "rfc6764",
-    feature = "rfc8414",
-    feature = "rfc8620"
-))]
-mod redirect;
-
-#[cfg(any(
-    feature = "autoconfig",
-    feature = "pacc",
-    feature = "rfc6764",
-    feature = "rfc8414",
-    feature = "rfc8620"
-))]
-pub(crate) use redirect::{DiscoveryRedirectStep, discovery_redirect_step};

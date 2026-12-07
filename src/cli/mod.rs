@@ -1,3 +1,5 @@
+//! # CLI
+//!
 //! Domain-organised command-line interface.
 //!
 //! The binary is an application: it runs the compose orchestrator on

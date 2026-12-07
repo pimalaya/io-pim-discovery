@@ -1,3 +1,5 @@
+//! # RFC 8620
+//!
 //! RFC 8620 JMAP service autodiscovery.
 //!
 //! RFC 8620 §2.2 locates the JMAP Session resource through a DNS SRV

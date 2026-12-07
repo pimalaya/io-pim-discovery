@@ -1,6 +1,8 @@
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+//! # io-pim-discovery
+//!
 //! I/O-free discovery of PIM (email, calendar, contacts) services.
 //!
 //! Given an email address or a domain, the coroutines here find where
@@ -41,10 +43,10 @@
 //! The [`client`] module (`client` feature, no std) holds the
 //! `DiscoveryClient` and `DiscoveryClientAsync` trait pair: an
 //! application implements `run` on its own host and inherits one
-//! method per coroutine. Under `std`, `DiscoveryClientStd` implements
-//! it over pimalaya-stream's `NetHost` and io-http's layer. The crate
-//! picks no TLS provider: the application enables one on
-//! pimalaya-stream.
+//! method per coroutine. Under `connect`, `client::connect` holds the
+//! runtime-free connection settings; under `std`, `client::std` holds
+//! `DiscoveryClientStd`, implementing the pair over pimalaya-stream's
+//! `NetHost` and io-http's layer. The application picks the TLS provider.
 //!
 //! The `compose` module reduces the mechanisms into one ranked list
 //! of service configurations; under `std`, its orchestrator runs them
@@ -96,19 +98,6 @@ pub mod rfc8620;
 pub mod rfc9110;
 #[cfg(feature = "rfc9728")]
 pub mod rfc9728;
-#[cfg(all(test, feature = "client"))]
-#[cfg_attr(
-    not(all(
-        feature = "autoconfig",
-        feature = "pacc",
-        feature = "rfc6764",
-        feature = "rfc8414",
-        feature = "rfc8620",
-        feature = "std"
-    )),
-    allow(dead_code)
-)]
-mod script;
 #[cfg(any(
     feature = "autoconfig",
     feature = "pacc",

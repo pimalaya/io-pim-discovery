@@ -1,3 +1,5 @@
+//! # Cross-domain commands
+//!
 //! Top-level discovery commands not tied to a single domain: `all`
 //! (everything, grouped by domain) and `auth` (authentication
 //! discovery: scheme probe plus OAuth server/resource metadata).
@@ -61,17 +63,6 @@ pub enum AuthCommand {
     Resource(AuthArgs),
 }
 
-/// URL argument shared by all `auth` subcommands.
-#[derive(Debug, Args)]
-pub struct AuthArgs {
-    /// URL to probe: an HTTP endpoint (`http`), an OAuth issuer
-    /// (`server`), or a protected resource (`resource`).
-    pub url: Url,
-    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
-    #[command(flatten)]
-    pub server: ServerArg,
-}
-
 impl AuthCommand {
     /// Runs the selected subcommand and prints the authentication result.
     pub fn execute(self, printer: &mut impl Printer, tls: &Tls) -> Result<()> {
@@ -105,6 +96,17 @@ impl AuthCommand {
             }
         }
     }
+}
+
+/// URL argument shared by all `auth` subcommands.
+#[derive(Debug, Args)]
+pub struct AuthArgs {
+    /// URL to probe: an HTTP endpoint (`http`), an OAuth issuer
+    /// (`server`), or a protected resource (`resource`).
+    pub url: Url,
+    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
+    #[command(flatten)]
+    pub server: ServerArg,
 }
 
 /// The `all` output: configs grouped into domain sections, each

@@ -1,3 +1,5 @@
+//! # Autoconfig
+//!
 //! Mozilla Thunderbird autoconfiguration discovery.
 
 pub mod cname;

@@ -1,3 +1,5 @@
+//! # CLI helpers
+//!
 //! Shared CLI helpers: the DNS resolver flag, the per-domain service
 //! sets, and the service-config list output.
 
@@ -24,9 +26,6 @@ use crate::{
     },
     shared::dns::{DNS_SERVER, resolver_url},
 };
-
-/// The orchestrator the commands run, over the CLI's own hosts.
-pub type DiscoveryCliCompose = DiscoveryCompose<DiscoveryCliHost>;
 
 /// Services of the email domain (JMAP included: it serves mail too;
 /// ManageSieve manages server-side mail filters).
@@ -58,6 +57,9 @@ pub const CONTACT: &[DiscoveryService] = &[
 
 /// Services of the file domain (generic WebDAV file storage).
 pub const FILE: &[DiscoveryService] = &[DiscoveryService::Webdav];
+
+/// The orchestrator the commands run, over the CLI's own hosts.
+pub type DiscoveryCliCompose = DiscoveryCompose<DiscoveryCliHost>;
 
 /// Network flags shared by every discovery command: the DNS resolver
 /// and the secure-only mode.
@@ -233,53 +235,5 @@ fn trust_name(trust: DiscoveryConfigTrust) -> &'static str {
         DiscoveryConfigTrust::Domain => "domain",
         DiscoveryConfigTrust::ThirdParty => "third-party",
         DiscoveryConfigTrust::Unauthenticated => "unauthenticated",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{string::ToString, vec};
-
-    use crate::{
-        cli::common::ConfigsOutput,
-        compose::config::{
-            DiscoveryAuthMethod, DiscoveryConfigSource, DiscoveryConfigTrust, DiscoveryEndpoint,
-            DiscoverySecurity, DiscoveryService, DiscoveryServiceConfig,
-        },
-    };
-
-    #[test]
-    fn prints_configs_as_columns_with_network_values_sanitized() {
-        let configs = vec![
-            DiscoveryServiceConfig {
-                service: DiscoveryService::Imap,
-                endpoint: DiscoveryEndpoint::Tcp {
-                    host: "imap.example.org".into(),
-                    port: 993,
-                    security: DiscoverySecurity::Tls,
-                },
-                username: Some("a\u{1b}[2Jb".into()),
-                auth: vec![DiscoveryAuthMethod::Password],
-                source: DiscoveryConfigSource::Srv,
-                resolved: false,
-                trust: DiscoveryConfigTrust::Unauthenticated,
-            },
-            DiscoveryServiceConfig {
-                service: DiscoveryService::Jmap,
-                endpoint: DiscoveryEndpoint::Http("https://example.org/jmap".into()),
-                username: None,
-                auth: vec![],
-                source: DiscoveryConfigSource::Jmap,
-                resolved: false,
-                trust: DiscoveryConfigTrust::Domain,
-            },
-        ];
-
-        let expected = "\
-SERVICE  ENDPOINT                    USERNAME  SOURCE  TRUST            AUTH
-imap     imap.example.org:993 (SSL)  a\u{fffd}[2Jb    srv     unauthenticated  password
-jmap     https://example.org/jmap    -         jmap    domain           -
-";
-        assert_eq!(ConfigsOutput(configs).to_string(), expected);
     }
 }

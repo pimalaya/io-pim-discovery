@@ -1,3 +1,5 @@
+//! # Domain commands
+//!
 //! Domain-organised discovery commands: `email`, `calendar`,
 //! `contact`. Each groups the mechanisms relevant to its PIM domain
 //! and presents their raw, per-mechanism output (no merging).
@@ -39,63 +41,6 @@ pub enum EmailCommand {
     Jmap(EmailArgs),
 }
 
-/// Discover file-storage services (WebDAV) for a domain.
-#[derive(Debug, Subcommand)]
-pub enum FileCommand {
-    /// First mechanism, in priority order, that yields a file config.
-    First(DomainArgs),
-    /// PACC configuration document.
-    Pacc(DomainArgs),
-}
-
-/// Discover calendar services (CalDAV, JMAP, Google Calendar, Microsoft
-/// Graph) for a domain.
-#[derive(Debug, Subcommand)]
-pub enum CalendarCommand {
-    /// First mechanism, in priority order, that yields a calendar config.
-    First(DomainArgs),
-    /// RFC 6764 CalDAV resolution.
-    Dav(DomainArgs),
-    /// PACC configuration document.
-    Pacc(DomainArgs),
-    /// RFC 8620 JMAP session resolution.
-    Jmap(DomainArgs),
-}
-
-/// Discover contact services (CardDAV, JMAP, Google People, Microsoft
-/// Graph) for a domain.
-#[derive(Debug, Subcommand)]
-pub enum ContactCommand {
-    /// First mechanism, in priority order, that yields a contact config.
-    First(DomainArgs),
-    /// RFC 6764 CardDAV resolution.
-    Dav(DomainArgs),
-    /// PACC configuration document.
-    Pacc(DomainArgs),
-    /// RFC 8620 JMAP session resolution.
-    Jmap(DomainArgs),
-}
-
-/// An email address plus the shared DNS resolver flag.
-#[derive(Debug, Args)]
-pub struct EmailArgs {
-    /// Email address to discover configs for.
-    pub email: String,
-    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
-    #[command(flatten)]
-    pub server: ServerArg,
-}
-
-/// A bare domain plus the shared DNS resolver flag.
-#[derive(Debug, Args)]
-pub struct DomainArgs {
-    /// Domain to discover configs for.
-    pub domain: String,
-    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
-    #[command(flatten)]
-    pub server: ServerArg,
-}
-
 impl EmailCommand {
     /// Runs the selected subcommand and prints the resulting configs.
     pub fn execute(self, printer: &mut impl Printer, tls: &Tls) -> Result<()> {
@@ -134,6 +79,15 @@ impl EmailCommand {
     }
 }
 
+/// Discover file-storage services (WebDAV) for a domain.
+#[derive(Debug, Subcommand)]
+pub enum FileCommand {
+    /// First mechanism, in priority order, that yields a file config.
+    First(DomainArgs),
+    /// PACC configuration document.
+    Pacc(DomainArgs),
+}
+
 impl FileCommand {
     /// Runs the selected subcommand and prints the resulting configs.
     pub fn execute(self, printer: &mut impl Printer, tls: &Tls) -> Result<()> {
@@ -148,6 +102,20 @@ impl FileCommand {
 
         printer.out(ConfigsOutput(configs))
     }
+}
+
+/// Discover calendar services (CalDAV, JMAP, Google Calendar, Microsoft
+/// Graph) for a domain.
+#[derive(Debug, Subcommand)]
+pub enum CalendarCommand {
+    /// First mechanism, in priority order, that yields a calendar config.
+    First(DomainArgs),
+    /// RFC 6764 CalDAV resolution.
+    Dav(DomainArgs),
+    /// PACC configuration document.
+    Pacc(DomainArgs),
+    /// RFC 8620 JMAP session resolution.
+    Jmap(DomainArgs),
 }
 
 impl CalendarCommand {
@@ -179,6 +147,20 @@ impl CalendarCommand {
     }
 }
 
+/// Discover contact services (CardDAV, JMAP, Google People, Microsoft
+/// Graph) for a domain.
+#[derive(Debug, Subcommand)]
+pub enum ContactCommand {
+    /// First mechanism, in priority order, that yields a contact config.
+    First(DomainArgs),
+    /// RFC 6764 CardDAV resolution.
+    Dav(DomainArgs),
+    /// PACC configuration document.
+    Pacc(DomainArgs),
+    /// RFC 8620 JMAP session resolution.
+    Jmap(DomainArgs),
+}
+
 impl ContactCommand {
     /// Runs the selected subcommand and prints the resulting configs.
     pub fn execute(self, printer: &mut impl Printer, tls: &Tls) -> Result<()> {
@@ -206,6 +188,26 @@ impl ContactCommand {
 
         printer.out(ConfigsOutput(configs))
     }
+}
+
+/// An email address plus the shared DNS resolver flag.
+#[derive(Debug, Args)]
+pub struct EmailArgs {
+    /// Email address to discover configs for.
+    pub email: String,
+    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
+    #[command(flatten)]
+    pub server: ServerArg,
+}
+
+/// A bare domain plus the shared DNS resolver flag.
+#[derive(Debug, Args)]
+pub struct DomainArgs {
+    /// Domain to discover configs for.
+    pub domain: String,
+    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
+    #[command(flatten)]
+    pub server: ServerArg,
 }
 
 /// Runs the email mechanisms in priority order and returns the first

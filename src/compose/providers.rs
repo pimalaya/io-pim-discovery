@@ -17,6 +17,16 @@ use crate::compose::config::{
     DiscoverySecurity, DiscoveryService, DiscoveryServiceConfig,
 };
 
+const GOOGLE_AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+
+const MICROSOFT_AUTHORIZATION_ENDPOINT: &str =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+const MICROSOFT_TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+const MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT: &str =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode";
+const MICROSOFT_GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
+
 /// A provider covered by a fixed rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -283,154 +293,4 @@ fn microsoft_configs(email: &str, trust: DiscoveryConfigTrust) -> Vec<DiscoveryS
         graph(DiscoveryService::MsgraphCalendar, "Calendars.ReadWrite"),
         graph(DiscoveryService::MsgraphContacts, "Contacts.ReadWrite"),
     ]
-}
-
-const GOOGLE_AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-
-const MICROSOFT_AUTHORIZATION_ENDPOINT: &str =
-    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
-const MICROSOFT_TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
-const MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT: &str =
-    "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode";
-const MICROSOFT_GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::compose::{
-        config::{
-            DiscoveryAuthMethod, DiscoveryConfigTrust, DiscoveryService, DiscoveryServiceConfig,
-        },
-        providers::DiscoveryKnownProvider,
-    };
-
-    fn services(configs: &[DiscoveryServiceConfig]) -> Vec<DiscoveryService> {
-        configs.iter().map(|config| config.service).collect()
-    }
-
-    fn scopes(config: &DiscoveryServiceConfig) -> Vec<&str> {
-        config
-            .auth
-            .iter()
-            .filter_map(|method| match method {
-                DiscoveryAuthMethod::OauthAuthorizationCodeGrant { scope, .. }
-                | DiscoveryAuthMethod::OauthDeviceAuthorizationGrant { scope, .. } => {
-                    scope.as_deref()
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn find(
-        configs: &[DiscoveryServiceConfig],
-        service: DiscoveryService,
-    ) -> &DiscoveryServiceConfig {
-        configs
-            .iter()
-            .find(|config| config.service == service)
-            .expect("service offered")
-    }
-
-    #[test]
-    fn google_offers_the_apis_next_to_the_protocols() {
-        use DiscoveryService::*;
-
-        let trust = DiscoveryConfigTrust::Rule;
-        let configs = DiscoveryKnownProvider::Google.configs("a@gmail.com", trust);
-
-        assert_eq!(
-            services(&configs),
-            [Imap, Pop3, Smtp, Caldav, Carddav, Gmail, Gcal, Gpeople],
-        );
-
-        let gmail = find(&configs, Gmail);
-        assert_eq!(scopes(gmail), ["https://mail.google.com/"]);
-        assert_eq!(gmail.auth.len(), 1);
-
-        let gcal = find(&configs, Gcal);
-        assert_eq!(scopes(gcal), ["https://www.googleapis.com/auth/calendar"]);
-
-        let gpeople = find(&configs, Gpeople);
-        assert_eq!(
-            scopes(gpeople),
-            ["https://www.googleapis.com/auth/contacts"]
-        );
-    }
-
-    #[test]
-    fn microsoft_offers_graph_for_every_domain() {
-        use DiscoveryService::*;
-
-        let trust = DiscoveryConfigTrust::Rule;
-        let configs = DiscoveryKnownProvider::Microsoft.configs("a@outlook.com", trust);
-
-        assert_eq!(
-            services(&configs),
-            [Imap, Pop3, Smtp, Msgraph, MsgraphCalendar, MsgraphContacts],
-        );
-
-        // Both the authorization code and the device grant, each with
-        // the refresh scope.
-        let mail = "Mail.ReadWrite Mail.Send offline_access";
-        assert_eq!(scopes(find(&configs, Msgraph)), [mail, mail]);
-
-        let calendar = "Calendars.ReadWrite offline_access";
-        assert_eq!(
-            scopes(find(&configs, MsgraphCalendar)),
-            [calendar, calendar]
-        );
-
-        let contacts = "Contacts.ReadWrite offline_access";
-        assert_eq!(
-            scopes(find(&configs, MsgraphContacts)),
-            [contacts, contacts]
-        );
-    }
-
-    #[test]
-    fn provider_apis_are_not_probed() {
-        let trust = DiscoveryConfigTrust::Rule;
-        let configs = DiscoveryKnownProvider::Microsoft.configs("a@outlook.com", trust);
-        assert!(
-            find(&configs, DiscoveryService::Msgraph)
-                .probe_urls()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn the_microsoft_labels_match_right_under_a_public_suffix_only() {
-        let hosted = [
-            "outlook.com",
-            "hotmail.fr",
-            "live.de",
-            "outlook.com.br",
-            "Hotmail.Co.UK",
-            "msn.com",
-        ];
-        for domain in hosted {
-            assert_eq!(
-                DiscoveryKnownProvider::from_domain(domain),
-                Some(DiscoveryKnownProvider::Microsoft),
-                "{domain}"
-            );
-        }
-
-        let others = [
-            "live.example.org",
-            "outlook.example.com",
-            "hotmail.github.io",
-            "live",
-        ];
-        for domain in others {
-            assert_eq!(
-                DiscoveryKnownProvider::from_domain(domain),
-                None,
-                "{domain}"
-            );
-        }
-    }
 }

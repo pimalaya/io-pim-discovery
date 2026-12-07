@@ -38,9 +38,6 @@ use crate::{
     },
 };
 
-/// Owned DNS SRV answer record returned by [`discovery_dns_srv_lookup`].
-pub type SrvRecord = Record<RevNameBuf, Box<Srv>>;
-
 /// Errors that can occur during a single DNS SRV exchange.
 #[derive(Debug)]
 pub enum DiscoveryDnsSrvError {
@@ -81,6 +78,9 @@ impl Error for DiscoveryDnsSrvError {
         }
     }
 }
+
+/// Owned DNS SRV answer record returned by [`discovery_dns_srv_lookup`].
+pub type SrvRecord = Record<RevNameBuf, Box<Srv>>;
 
 /// Exchanges one DNS SRV question about the fully-formed `qname` (e.g.
 /// `_imap._tcp.example.org`) with `resolver`, a `tcp://host:port`

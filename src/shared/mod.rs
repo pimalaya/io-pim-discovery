@@ -1,3 +1,5 @@
+//! # Shared plumbing
+//!
 //! Plumbing shared across the discovery mechanisms: the DNS transport
 //! and record lookups, the HTTP fetch and the redirect walk.
 

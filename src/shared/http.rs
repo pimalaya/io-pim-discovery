@@ -24,7 +24,10 @@ use io_http::{
 use log::{debug, trace};
 use url::Url;
 
-use crate::coroutine::{DiscoveryHttpIo, DiscoveryRedirectStep, discovery_redirect_step};
+use crate::coroutine::{
+    DiscoveryHttpIo,
+    redirect::{DiscoveryRedirectStep, discovery_redirect_step},
+};
 
 /// Errors that can occur during a single HTTP GET.
 ///
@@ -69,6 +72,20 @@ impl Error for DiscoveryHttpGetError {
     }
 }
 
+impl fmt::Debug for DiscoveryHttpGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(code) => f.debug_tuple("Status").field(code).finish(),
+            Self::Redirect { url, code } => f
+                .debug_struct("Redirect")
+                .field("url", &HttpUrlLog(url.as_str()))
+                .field("code", code)
+                .finish(),
+            Self::Http(err) => f.debug_tuple("Http").field(err).finish(),
+        }
+    }
+}
+
 impl From<HttpSendError> for DiscoveryHttpGetError {
     fn from(err: HttpSendError) -> Self {
         Self::Http(err)
@@ -94,20 +111,6 @@ impl fmt::Debug for DiscoveryHttpGetOutput {
             .field("url", &HttpUrlLog(self.url.as_str()))
             .field("body_len", &self.body.len())
             .finish()
-    }
-}
-
-impl fmt::Debug for DiscoveryHttpGetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Status(code) => f.debug_tuple("Status").field(code).finish(),
-            Self::Redirect { url, code } => f
-                .debug_struct("Redirect")
-                .field("url", &HttpUrlLog(url.as_str()))
-                .field("code", code)
-                .finish(),
-            Self::Http(err) => f.debug_tuple("Http").field(err).finish(),
-        }
     }
 }
 
@@ -162,92 +165,5 @@ pub async fn discovery_http_get<V: DiscoveryHttpIo>(
             url: send.request.url,
             body: response.body,
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{format, string::ToString};
-
-    use io_http::coroutine::HttpRedirectDecision;
-    use url::Url;
-
-    use crate::{
-        client::IO,
-        script::*,
-        shared::http::{DiscoveryHttpGetError, discovery_http_get},
-    };
-
-    fn url() -> Url {
-        Url::parse(
-            "https://autoconfig.example.org/mail/config-v1.1.xml?emailaddress=a%40example.org",
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn a_redirect_proposes_to_stop_and_fails_naming_its_target() {
-        let location = "https://autoconfig.example.net/mail/config-v1.1.xml";
-        let run = script(
-            discovery_http_get(IO, &url()),
-            vec![send_with(302, &[("Location", location)])],
-        );
-
-        assert_eq!(run.decides()[0].proposed, HttpRedirectDecision::Stop);
-        assert!(matches!(
-            &run.output,
-            Err(DiscoveryHttpGetError::Redirect { url, code: 302 }) if url.as_str() == location
-        ));
-        assert_eq!(run.requests().len(), 1);
-    }
-
-    #[test]
-    fn a_host_deciding_to_follow_gets_the_document_of_the_target() {
-        let location = "https://autoconfig.example.net/mail/config-v1.1.xml";
-        let replies = vec![
-            send_with(302, &[("Location", location)]),
-            decide(HttpRedirectDecision::FollowWithoutAuth),
-            ok(b"<clientConfig/>"),
-        ];
-        let run = script(discovery_http_get(IO, &url()), replies);
-
-        let output = run.output.as_ref().unwrap();
-        assert_eq!(output.body, b"<clientConfig/>");
-        assert_eq!(output.url.as_str(), location, "the document's origin");
-        assert_eq!(run.requests()[1].url.as_str(), location);
-    }
-
-    #[test]
-    fn a_redirect_leaving_tls_fails_whatever_the_host_would_decide() {
-        let location = "http://autoconfig.example.org/mail/config-v1.1.xml";
-        let run = script(
-            discovery_http_get(IO, &url()),
-            vec![send_with(301, &[("Location", location)])],
-        );
-
-        assert!(matches!(
-            run.output,
-            Err(DiscoveryHttpGetError::Redirect { .. })
-        ));
-        assert!(run.decides().is_empty());
-    }
-
-    #[test]
-    fn a_redirect_error_prints_its_url_redacted() {
-        let url = Url::parse("https://example.net/x?emailaddress=anna%40example.org").unwrap();
-        let err = DiscoveryHttpGetError::Redirect { url, code: 302 };
-
-        assert!(!err.to_string().contains("anna"), "{err}");
-        assert!(!format!("{err:?}").contains("anna"), "{err:?}");
-    }
-
-    #[test]
-    fn a_failure_status_is_an_error() {
-        let run = script(discovery_http_get(IO, &url()), vec![send(404, b"")]);
-
-        assert!(matches!(
-            run.output,
-            Err(DiscoveryHttpGetError::Status(404))
-        ));
     }
 }

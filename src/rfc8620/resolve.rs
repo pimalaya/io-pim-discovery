@@ -166,61 +166,11 @@ fn jmap_origin(domain: &str, srv: Option<(String, u16)>) -> Result<Url, Discover
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
-
-    use url::Url;
-
-    use crate::{
-        client::IO,
-        rfc8620::resolve::{DiscoveryJmapResolveOutput, discovery_jmap_resolve, jmap_origin},
-        script::*,
-    };
-
-    /// A bare DNS answer: one SRV record naming `target` on port 443, or
-    /// no record.
-    fn srv_answer(target: Option<&str>) -> Vec<u8> {
-        let records: Vec<Vec<u8>> = target
-            .map(|target| {
-                let mut rdata = vec![0, 0, 0, 1, 0x01, 0xBB];
-                rdata.extend(dns_wire_name(target));
-                dns_record(33, &rdata)
-            })
-            .into_iter()
-            .collect();
-
-        dns_answer(&records)
-    }
-
-    /// Resolves JMAP on `example.com`, answering the SRV lookup with
-    /// `srv` then the session probe with a challenged 401.
-    fn resolve(srv: Vec<u8>) -> DiscoveryJmapResolveOutput {
-        let resolver = Url::parse("tcp://1.1.1.1:53").unwrap();
-        let challenge = send_with(401, &[("WWW-Authenticate", "Bearer")]);
-        let resolve = discovery_jmap_resolve(IO, &resolver, "example.com");
-
-        script(resolve, vec![dns(&srv), challenge]).output.unwrap()
-    }
+    use crate::rfc8620::resolve::jmap_origin;
 
     #[test]
     fn a_domain_that_is_not_a_host_name_builds_no_origin() {
         assert!(jmap_origin("example.org:8443/x?", None).is_err());
         assert!(jmap_origin("example.org", Some(("jmap.example.net/x?".into(), 443))).is_err());
-    }
-
-    #[test]
-    fn the_output_tells_whether_an_srv_record_named_the_origin() {
-        let output = resolve(srv_answer(None));
-        assert_eq!(
-            output.session.url.as_str(),
-            "https://example.com/.well-known/jmap"
-        );
-        assert!(!output.srv);
-
-        let output = resolve(srv_answer(Some("jmap.example.net")));
-        assert_eq!(
-            output.session.url.as_str(),
-            "https://jmap.example.net/.well-known/jmap"
-        );
-        assert!(output.srv);
     }
 }

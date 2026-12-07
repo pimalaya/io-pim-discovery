@@ -153,7 +153,9 @@ fn follow(domain: &str, aliases: &[(String, String)]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::autoconfig::cname::*;
+    use alloc::{string::ToString, vec};
+
+    use crate::autoconfig::cname::follow;
 
     #[test]
     fn follow_reaches_the_last_target_of_a_chain() {

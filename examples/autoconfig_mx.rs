@@ -1,3 +1,5 @@
+//! # Autoconfig MX lookup
+//!
 //! Runs the autoconfig DNS MX lookup directly on a host of its own: a
 //! pump over the crate's vocabulary answering the network requests
 //! with plain `TcpStream`s, no client wrapper, no pimalaya-stream. The

@@ -38,8 +38,10 @@ use url::Url;
 
 use crate::{
     client::{
-        DISCOVERY_DNS_PROFILE, DISCOVERY_DNS_READ_TIMEOUT, DISCOVERY_READ_TIMEOUT, DiscoveryClient,
-        DiscoveryClientError, discovery_request_timeout,
+        DiscoveryClient,
+        connect::{DISCOVERY_DNS_PROFILE, DISCOVERY_DNS_READ_TIMEOUT, DISCOVERY_READ_TIMEOUT},
+        discovery_request_timeout,
+        error::DiscoveryClientError,
     },
     coroutine::{Discovery, DiscoveryOutput, DiscoveryYield},
 };
@@ -162,82 +164,5 @@ impl DiscoveryClient for DiscoveryCliHost {
 
     fn resolver(&self) -> &Url {
         &self.resolver
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        error::Error,
-        io::{Read, Write},
-        net::TcpListener,
-        string::ToString,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    use url::Url;
-
-    use crate::{
-        cli::{common::DiscoveryCliCompose, host::DiscoveryCliHost},
-        client::{DISCOVERY_DNS_READ_TIMEOUT, DiscoveryClient},
-        compose::client::DiscoveryCompose,
-    };
-
-    /// The host speaks DNS over TCP to a loopback resolver answering
-    /// `NOERROR` to one question.
-    #[test]
-    fn the_cli_host_answers_a_dns_lookup() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut len = [0u8; 2];
-            stream.read_exact(&mut len).unwrap();
-            let mut query = vec![0; u16::from_be_bytes(len) as usize];
-            stream.read_exact(&mut query).unwrap();
-
-            let mut answer = vec![query[0], query[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
-            answer.extend_from_slice(&query[12..]);
-            stream
-                .write_all(&(answer.len() as u16).to_be_bytes())
-                .unwrap();
-            stream.write_all(&answer).unwrap();
-        });
-
-        let resolver = Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap();
-        let mut host = DiscoveryCliHost::new(resolver, Default::default(), false);
-
-        assert!(host.dns_probe("example.org").unwrap().is_answer());
-    }
-
-    /// The resolver check against a resolver accepting and saying
-    /// nothing gives up at the DNS read deadline (10 s), not the HTTP
-    /// one (60 s).
-    #[test]
-    fn the_cli_host_gives_up_on_a_silent_resolver_at_the_dns_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let peer = listener.accept();
-            thread::sleep(Duration::from_secs(120));
-            drop(peer);
-        });
-
-        let resolver: Url = format!("tcp://127.0.0.1:{port}").parse().unwrap();
-        let dns = resolver.clone();
-        let compose: DiscoveryCliCompose =
-            DiscoveryCompose::from_fn(resolver, move |secure_only| {
-                DiscoveryCliHost::new(dns.clone(), Default::default(), secure_only)
-            });
-
-        let started = Instant::now();
-        let err = compose.check_resolver("anna@example.org").unwrap_err();
-        let elapsed = started.elapsed();
-
-        let cause = err.source().map(ToString::to_string).unwrap_or_default();
-        assert!(cause.contains("did not answer"), "{err:?}");
-        assert!(elapsed >= DISCOVERY_DNS_READ_TIMEOUT, "{elapsed:?}");
-        assert!(elapsed < DISCOVERY_DNS_READ_TIMEOUT * 2, "{elapsed:?}");
     }
 }

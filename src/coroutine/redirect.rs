@@ -1,3 +1,5 @@
+//! # Redirect step
+//!
 //! The redirect step shared by the HTTP probes.
 
 use io_free::{io::Io, vocab::Yields};

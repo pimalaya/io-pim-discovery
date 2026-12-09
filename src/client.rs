@@ -10,6 +10,8 @@
 //! the discovery and the HTTP connections kept from command to command.
 //!
 //! ```rust,no_run
+//! use std::sync::Arc;
+//!
 //! use io_free_hosts::net::view::NetView;
 //! use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
 //!
@@ -18,9 +20,18 @@
 //!     env: io_free_hosts::env::std;
 //! }
 //!
+//! /// The application's configuration, sharing its net view.
+//! struct Config(Arc<NetView>);
+//!
+//! impl AsRef<Arc<NetView>> for Config {
+//!     fn as_ref(&self) -> &Arc<NetView> {
+//!         &self.0
+//!     }
+//! }
+//!
 //! # #[cfg(feature = "rfc6186")]
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let config = NetView::default();
+//!     let config = Config(Arc::new(NetView::default()));
 //!     let mut app = App::new(&config);
 //!     let mut session = DiscoverySession::new("tcp://1.1.1.1:53".parse()?);
 //!     let lookup = app.discovery_mail_srv_lookup(&mut session, "example.org");

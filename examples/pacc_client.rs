@@ -10,7 +10,7 @@
 //!   cargo run --example pacc-client --features pacc
 //! ```
 
-use std::env;
+use std::{env, sync::Arc};
 
 use io_free_hosts::net::view::NetView;
 use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
@@ -21,6 +21,16 @@ io_free::app! {
     env: io_free_hosts::env::std;
 }
 
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
 fn main() {
     env_logger::init();
 
@@ -28,7 +38,7 @@ fn main() {
     let dns = env::var("DNS").unwrap_or_else(|_| String::from("1.1.1.1:53"));
     let resolver = Url::parse(&format!("tcp://{dns}")).expect("DNS must be `host:port`");
 
-    let config = NetView::default();
+    let config = Config(Arc::new(NetView::default()));
     let mut app = App::new(&config);
     let mut session = DiscoverySession::new(resolver);
 

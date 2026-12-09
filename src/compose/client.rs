@@ -1768,11 +1768,17 @@ mod tests {
         #[derive(Clone)]
         pub struct Loopback(Arc<NetView>);
 
+        impl AsRef<Arc<NetView>> for Loopback {
+            fn as_ref(&self) -> &Arc<NetView> {
+                &self.0
+            }
+        }
+
         impl DiscoveryComposeRunners for Loopback {
             type Runner<'a> = App<'a>;
 
             fn runner(&self) -> App<'_> {
-                App::new(&*self.0)
+                App::new(self)
             }
         }
 

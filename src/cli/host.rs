@@ -80,13 +80,20 @@ impl DiscoveryCliRunners {
     }
 }
 
-/// One `App` per command, borrowing the shared settings, and a session
-/// opening its DNS connections direct.
+/// The configuration of every command's `App`: the shared net view.
+impl AsRef<Arc<NetView>> for DiscoveryCliRunners {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
+/// One `App` per command, sharing the settings, and a session opening its
+/// DNS connections direct.
 impl DiscoveryComposeRunners for DiscoveryCliRunners {
     type Runner<'a> = App<'a>;
 
     fn runner(&self) -> App<'_> {
-        App::new(&*self.0)
+        App::new(self)
     }
 
     fn session(&self, resolver: Url) -> DiscoverySession {

@@ -1,11 +1,9 @@
-//! # Discovery client error
+//! # Discovery command error
 //!
-//! The error of every client method, one transparent variant per
+//! The error of every discovery command, one transparent variant per
 //! coroutine error, and the HTTP exchange failure under any of them.
 
 use core::{error::Error, fmt};
-
-use alloc::boxed::Box;
 
 use io_http::coroutine::{HttpSendError, http_send_error};
 
@@ -41,7 +39,7 @@ use crate::rfc9728::DiscoveryOauthResourceResolveError;
 ))]
 use crate::shared::dns::{DiscoveryDnsProbeError, DiscoveryDnsTxtError};
 
-/// Errors returned by the client surfaces.
+/// Errors returned by the discovery commands.
 ///
 /// Every variant is transparent: it shows its inner error's message and
 /// hands on its inner error's source.
@@ -119,13 +117,6 @@ pub enum DiscoveryClientError {
     /// The RFC 9728 metadata resolve failed.
     #[cfg(feature = "rfc9728")]
     OauthResource(DiscoveryOauthResourceResolveError),
-    /// The implementor's own transport failed.
-    ///
-    /// [`DiscoveryClientStd`](crate::client::std::DiscoveryClientStd) answers
-    /// its network failures to the coroutine, so they come back in its error;
-    /// this variant is for failures outside any coroutine, such as a JNI
-    /// upcall or a runtime-specific socket error.
-    Transport(Box<dyn Error + Send + Sync>),
 }
 
 impl DiscoveryClientError {
@@ -140,12 +131,7 @@ impl DiscoveryClientError {
     /// that does not parse, a DNS failure) and for a request refused
     /// before any byte of it was sent ([`HttpSendError::is_refused`]).
     /// It walks the source chain with io-http's [`http_send_error`].
-    #[allow(irrefutable_let_patterns)]
     pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        if let Self::Transport(err) = self {
-            return http_send_error(err.as_ref());
-        }
-
         http_send_error(self)
     }
 }
@@ -205,7 +191,6 @@ impl fmt::Display for DiscoveryClientError {
             Self::OauthServer(err) => fmt::Display::fmt(err, f),
             #[cfg(feature = "rfc9728")]
             Self::OauthResource(err) => fmt::Display::fmt(err, f),
-            Self::Transport(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -265,7 +250,6 @@ impl Error for DiscoveryClientError {
             Self::OauthServer(err) => err.source(),
             #[cfg(feature = "rfc9728")]
             Self::OauthResource(err) => err.source(),
-            Self::Transport(err) => err.source(),
         }
     }
 }

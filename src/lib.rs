@@ -38,23 +38,27 @@
 //! transport, the HTTP fetch and the redirect walk they have in
 //! common.
 //!
-//! ## The clients
+//! ## The commands
 //!
-//! The [`client`] module (`client` feature, no std) holds the
-//! `DiscoveryClient` and `DiscoveryClientAsync` trait pair: an
-//! application implements `run` on its own host and inherits one
-//! method per coroutine. Under `connect`, `client::connect` holds the
-//! runtime-free connection settings; under `std`, `client::std` holds
-//! `DiscoveryClientStd`, implementing the pair over pimalaya-stream's
-//! `NetHost` and io-http's layer. The application picks the TLS provider.
+//! The crate ships no client building its own host. The `client`
+//! module, there as soon as one mechanism is, extends io-free's runners
+//! with the `DiscoveryRun` and `DiscoveryRunAsync` traits, one command
+//! per coroutine: an application declares its catalogue with io-free's
+//! `app!` (io-free-hosts' net module, say) and calls the commands on its
+//! `App`, each lent a `DiscoverySession` (the resolver, the profiles,
+//! the DNS read deadline, the secure-only mode, the redirect policy and
+//! the HTTP connections). A command runs its coroutine inside a layer
+//! answering the exchanges with io-http's layer and forwarding the
+//! network requests of DNS over TCP to the catalogue. The application
+//! picks the TLS provider and the proxy, in its catalogue.
 //!
 //! The `compose` module reduces the mechanisms into one ranked list
 //! of service configurations; under `std`, its orchestrator runs them
-//! in parallel, each on a client of its own, over any implementation
-//! of the trait pair.
+//! in parallel, each command on a runner and a session the application
+//! builds per thread (`DiscoveryComposeRunners`).
 //!
 //! The `cli` feature adds the `pim-discovery` binary, an application
-//! running the orchestrator on hosts of its own. One mechanism needs
+//! running the orchestrator on a catalogue of its own. One mechanism needs
 //! std without the `std` feature: autoconfig, whose XML parser is a
 //! std crate.
 //!
@@ -70,8 +74,14 @@ extern crate std;
 pub mod autoconfig;
 #[cfg(feature = "cli")]
 pub mod cli;
-#[cfg(feature = "client")]
-#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+#[cfg(any(
+    feature = "autoconfig",
+    feature = "pacc",
+    feature = "rfc6186",
+    feature = "rfc6764",
+    feature = "rfc8414",
+    feature = "rfc8620"
+))]
 pub mod client;
 #[cfg(any(
     feature = "autoconfig",

@@ -11,11 +11,11 @@ use std::{
 
 use anyhow::Result;
 use clap::Args;
+use io_free_hosts::tls::Tls;
 use pimalaya_cli::{columns::Columns, sanitize};
-use pimalaya_stream::tls::Tls;
 
 use crate::{
-    cli::host::DiscoveryCliHost,
+    cli::host::DiscoveryCliRunners,
     compose::{
         client::DiscoveryCompose,
         config::{
@@ -58,8 +58,8 @@ pub const CONTACT: &[DiscoveryService] = &[
 /// Services of the file domain (generic WebDAV file storage).
 pub const FILE: &[DiscoveryService] = &[DiscoveryService::Webdav];
 
-/// The orchestrator the commands run, over the CLI's own hosts.
-pub type DiscoveryCliCompose = DiscoveryCompose<DiscoveryCliHost>;
+/// The orchestrator the commands run, over the CLI's own catalogue.
+pub type DiscoveryCliCompose = DiscoveryCompose<DiscoveryCliRunners>;
 
 /// Network flags shared by every discovery command: the DNS resolver
 /// and the secure-only mode.
@@ -78,16 +78,13 @@ pub struct ServerArg {
 
 impl ServerArg {
     /// Builds the orchestrator resolving DNS through the flag, each
-    /// mechanism running on a [`DiscoveryCliHost`] of its own, its
-    /// HTTPS connections secured with `tls`.
+    /// command running on an `App` of the CLI's catalogue
+    /// ([`DiscoveryCliRunners`]), its HTTPS connections secured with
+    /// `tls`.
     pub fn client(&self, tls: &Tls) -> Result<DiscoveryCliCompose> {
         let resolver = resolver_url(&self.server)?;
-        let dns = resolver.clone();
-        let tls = tls.clone();
-
-        let client = DiscoveryCompose::from_fn(resolver, move |secure_only| {
-            DiscoveryCliHost::new(dns.clone(), tls.clone(), secure_only)
-        });
+        let runners = DiscoveryCliRunners::new(tls.clone());
+        let client = DiscoveryCompose::new(resolver, runners);
 
         Ok(client.with_secure_only(self.secure_only))
     }

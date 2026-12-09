@@ -10,11 +10,16 @@
 
 #![allow(dead_code)]
 
+pub mod net;
+
 use core::{future::Future, pin::pin};
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffers},
-    net::{Handle, NetConnect, NetConnectTo, NetError, NetOutput, NetRead, NetYield},
+    net::{
+        Handle, NetError, NetOutput, NetRead, NetYield,
+        connect::{NetConnect, NetConnectTo},
+    },
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -96,7 +101,7 @@ impl<T> Run<T> {
         self.asked
             .iter()
             .filter_map(|ask| match ask {
-                DiscoveryYield::Net(NetYield::Write((_, bytes))) => Some(bytes.as_slice()),
+                DiscoveryYield::Net(NetYield::Write(params)) => Some(params.bytes.as_slice()),
                 _ => None,
             })
             .collect()
@@ -147,7 +152,8 @@ pub fn script<F: Future>(coroutine: F, replies: Vec<Reply>) -> Run<F::Output> {
                 answer.buffers().remove(*handle);
                 answer.reply(DiscoveryOutput::Net(NetOutput::Close(Ok(()))));
             }
-            DiscoveryYield::Net(NetYield::Read((handle, _))) => {
+            DiscoveryYield::Net(NetYield::Read(params)) => {
+                let handle = &params.handle;
                 let bytes = match replies.next() {
                     Some(Reply::Read(bytes)) => Ok(bytes),
                     Some(Reply::Dns(message)) => {
@@ -179,7 +185,7 @@ pub fn script<F: Future>(coroutine: F, replies: Vec<Reply>) -> Run<F::Output> {
                     Err(err) => answer.fail::<NetRead>(err),
                 }
             }
-            DiscoveryYield::Net(NetYield::TlsUpgrade(_)) => panic!("no TLS upgrade expected"),
+            DiscoveryYield::Net(_) => panic!("only stream requests expected"),
             DiscoveryYield::Send(params) => match replies.next() {
                 Some(Reply::Send(reply)) => answer.reply(DiscoveryOutput::Send(reply)),
                 _ => panic!("expected a send reply for {:?}", params.request),
@@ -240,8 +246,8 @@ fn last_query(asked: &[DiscoveryYield], handle: Handle) -> &[u8] {
         .iter()
         .rev()
         .find_map(|ask| match ask {
-            DiscoveryYield::Net(NetYield::Write((written, bytes))) if *written == handle => {
-                Some(&bytes[2..])
+            DiscoveryYield::Net(NetYield::Write(params)) if params.handle == handle => {
+                Some(&params.bytes[2..])
             }
             _ => None,
         })

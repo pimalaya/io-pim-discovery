@@ -4,9 +4,9 @@ PIM discovery CLI and client library for Rust
 
 This project is composed of 3 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole discovery logic, usable anywhere, and the `DiscoveryClient` trait pair an application implements on its own host (`client` feature, plus one feature per mechanism, each implying `client`)
-- Mid-level **client**, based on coroutines: `DiscoveryClientStd`, standard and blocking, over pimalaya-stream's `NetHost` and io-http's layer, and the parallel compose orchestrator (`std` feature, its runtime-free options behind `connect`; the application enables a TLS provider on pimalaya-stream)
-- High-level **CLI**, an application running the orchestrator on hosts of its own (`cli` feature)
+- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole discovery logic, run by any host, blocking or async (`client` feature, plus one feature per mechanism, each implying `client`)
+- Mid-level **commands**: `DiscoveryRun` and `DiscoveryRunAsync`, io-free's runners extended with one command per coroutine, called on the application's `app!` catalogue, whose net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one) owns the sockets, the TLS and the proxy; under `std`, the parallel compose orchestrator running them
+- High-level **CLI**, an application running the orchestrator on a catalogue of its own (`cli` feature)
 
 ## Table of contents
 
@@ -30,7 +30,7 @@ This project is composed of 3 feature-gated layers:
 - **JMAP discovery**: the session URL through DNS SRV and the well-known URI.
 - **Authentication discovery**: a URL's auth schemes and its OAuth 2.0 server metadata.
 - **Unified compose**: every mechanism from one email address, in one ranked list.
-- **CLI**: `pim-discovery`, with TLS via Rustls (ring), or another provider enabled on pimalaya-stream.
+- **CLI**: `pim-discovery`, with TLS via Rustls (ring), or another provider enabled on io-free-hosts.
 
 > [!TIP]
 > io-pim-discovery is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate each mechanism. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-pim-discovery/latest/features).
@@ -87,7 +87,27 @@ pim-discovery auth server https://api.fastmail.com
 pim-discovery --json all user@fastmail.com
 ```
 
-Run `pim-discovery --help` for the full command tree, flags and TLS options. See documentation at [docs.rs](https://docs.rs/io-pim-discovery/latest/io_pim_discovery).
+Run `pim-discovery --help` for the full command tree, flags and TLS options.
+
+As a library, an application declares its catalogue once with io-free's `app!`, then calls the commands of `DiscoveryRun` on it, lending each the `DiscoverySession` of one resolver, which holds the profiles, the DNS read deadline, the secure-only mode, the redirect policy and the HTTP connections kept from command to command:
+
+```rust,ignore
+use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+let mut app = App::new(&config);
+let mut session = DiscoverySession::new("tcp://1.1.1.1:53".parse()?);
+
+let report = app.discovery_mail_srv_lookup(&mut session, "example.org")?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `DiscoveryRunAsync`, each a `Send` future. The compose orchestrator takes a `DiscoveryComposeRunners`, building an `App` and a session per command on each of its threads.
+
+See documentation at [docs.rs](https://docs.rs/io-pim-discovery/latest/io_pim_discovery).
 
 ## Examples
 

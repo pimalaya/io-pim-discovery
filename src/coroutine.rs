@@ -13,16 +13,15 @@
 //! crate: io-free's network group, [`HttpSend`] and
 //! [`HttpRedirectDecide`].
 //!
-//! A coroutine asks its connections and its exchanges with the
-//! default [`NetProfile`](io_free::net::NetProfile): the host stamps the
-//! profile of the application's settings, an exchange's with
-//! [`HttpYield::set_profile`](io_http::coroutine::HttpYield::set_profile).
-//! It reads with no deadline of its own: the host bounds each read.
+//! A coroutine asks its connections and its exchanges with the default
+//! [`NetProfile`](io_free::net::connect::NetProfile), and reads with no
+//! deadline of its own: what runs it stamps the profiles and bounds the
+//! reads, as the commands of the `client` module do from their session.
 //!
-//! A redirect is decided by the host and executed by the coroutine:
-//! where one belongs to the discovery, the coroutine asks
+//! A redirect is decided by what runs the coroutine and executed by the
+//! coroutine: where one belongs to the discovery, the coroutine asks
 //! [`HttpRedirectDecide`], proposing its own policy, and builds the next
-//! request itself. Whatever the host answers, the coroutine follows
+//! request itself. Whatever the answer, the coroutine follows
 //! [`DISCOVERY_MAX_REDIRECTS`] redirects at most, never from `https` to
 //! `http` nor to any other scheme: those end the probe without asking.
 
@@ -36,7 +35,7 @@
 pub(crate) mod redirect;
 
 use io_free::{
-    net::{NetClose, NetConnect, NetRead, NetWrite},
+    net::{NetClose, NetRead, NetWrite, connect::NetConnect},
     vocab,
     vocab::Yields,
 };

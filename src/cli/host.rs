@@ -1,168 +1,94 @@
-//! # The CLI's host
+//! # The CLI's catalogue
 //!
-//! [`DiscoveryCliHost`] is the io-free host the `pim-discovery` binary
-//! runs the discovery coroutines on: pimalaya-stream's [`NetHost`]
-//! answering the DNS-over-TCP requests, io-http's [`HttpLayer`] on it
-//! answering the HTTP exchanges, one connection per origin, and the
-//! read buffers of those connections. It implements
-//! [`DiscoveryClient`], so that the compose orchestrator runs each
-//! mechanism on a host of its own.
+//! The `pim-discovery` binary is an io-free application: its catalogue
+//! ([`App`]) holds io-free-hosts' blocking net and env modules, and
+//! [`DiscoveryCliRunners`] builds one `App` and one session per command of
+//! the compose orchestrator, from the network settings of the command line.
 //!
-//! The DNS connections open direct ([`DISCOVERY_DNS_PROFILE`]), the
-//! HTTP ones through the proxy of the environment. A DNS-over-TCP
-//! connect, write or read waits [`DISCOVERY_DNS_READ_TIMEOUT`] at most;
-//! the connect, the TLS handshake, each write and each read of an HTTP
-//! exchange wait [`DISCOVERY_READ_TIMEOUT`], as the library's std client
-//! does by default. The host follows no redirect itself: a redirect the
-//! coroutine may follow is decided as the coroutine proposes. In
-//! secure-only mode, a plain `http` exchange is refused before any
-//! connection.
+//! The HTTP connections take the environment's proxy (profile 0); the DNS
+//! ones go direct ([`DISCOVERY_CLI_DNS_PROFILE`]). A DNS-over-TCP read waits
+//! [`DISCOVERY_DNS_READ_TIMEOUT`] at most, the reads and writes of an HTTP
+//! exchange [`DISCOVERY_CLI_READ_TIMEOUT`]. The net module holds one
+//! connect deadline for every profile: the CLI gives it the DNS one, so
+//! that a network dropping TCP port 53 fails the resolver check, which
+//! runs before every mechanism, within 10 s; an HTTP connect and its TLS
+//! handshake wait as long. The redirects are decided as the coroutines
+//! propose.
 
-use std::{
-    future::Future,
-    pin::{Pin, pin},
-    string::String,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use io_free::{
-    buffer::ReadBuffers,
-    io::Io,
-    net::{Net, NetYield},
-    pump::{Pump, PumpState},
+use io_free::net::connect::NetProfile;
+use io_free_hosts::{
+    net::{
+        proxy::NetProxy,
+        view::{NetProfileView, NetView},
+    },
+    tls::Tls,
 };
-use io_http::{
-    coroutine::HttpSendError, layer::HttpLayer, rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN,
-};
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use url::Url;
 
 use crate::{
-    client::{
-        DiscoveryClient,
-        connect::{DISCOVERY_DNS_PROFILE, DISCOVERY_DNS_READ_TIMEOUT, DISCOVERY_READ_TIMEOUT},
-        discovery_request_timeout,
-        error::DiscoveryClientError,
-    },
-    coroutine::{Discovery, DiscoveryOutput, DiscoveryYield},
+    client::{DISCOVERY_DNS_READ_TIMEOUT, DiscoverySession},
+    compose::client::DiscoveryComposeRunners,
 };
 
-/// The size the read buffers start at, in octets.
-const READ_BUFFER_SIZE: usize = 16 * 1024;
-
-/// The size a read buffer may grow to, in octets: past the largest
-/// HTTP head and the largest DNS message.
-const READ_BUFFER_LIMIT: usize = 16 * HTTP_DEFAULT_MAX_HEADERS_LEN;
-
-/// The network vocabulary token the layer runs with.
-const NET: Io<Net> = Io::new();
-
-/// The network of one discovery mechanism, as the CLI runs it.
-pub struct DiscoveryCliHost {
-    net: NetHost,
-    buffers: ReadBuffers,
-    layer: HttpLayer,
-    resolver: Url,
-    secure_only: bool,
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
 }
 
-impl DiscoveryCliHost {
-    /// A host asking `resolver`, its `https` connections secured with
-    /// `tls`, offering `http/1.1` when `tls` names no ALPN protocol.
-    /// Nothing is sent yet.
-    pub fn new(resolver: Url, tls: Tls, secure_only: bool) -> Self {
-        let mut layer = HttpLayer::default();
-        if !tls.rustls.alpn.is_empty() {
-            layer.alpn = tls.rustls.alpn.clone();
-        }
+/// The profile the CLI's DNS-over-TCP connections open with: direct,
+/// whatever proxy the HTTP connections take.
+pub const DISCOVERY_CLI_DNS_PROFILE: NetProfile = NetProfile(1);
 
-        let mut net = NetHost::new(tls, Proxy::default());
-        net.set_profile(DISCOVERY_DNS_PROFILE, Tls::default(), Proxy::None);
-        net.set_read_timeout(Some(DISCOVERY_READ_TIMEOUT));
+/// How long a read or a write waits for an HTTP server (a
+/// DNS-over-HTTPS resolver included): 60 s, as across the family.
+pub const DISCOVERY_CLI_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-        Self {
-            net,
-            buffers: ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
-            layer,
-            resolver,
-            secure_only,
-        }
-    }
+/// The CLI's network settings, shared by the `App` of every command.
+#[derive(Clone, Debug)]
+pub struct DiscoveryCliRunners(Arc<NetView>);
 
-    /// Runs a coroutine over [`Discovery`] to completion. A network
-    /// request outside the layer is a DNS-over-TCP one: its connect, its
-    /// write and a read asking no timeout of its own wait
-    /// [`DISCOVERY_DNS_READ_TIMEOUT`].
-    fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
-        let Self {
-            net,
-            buffers,
-            layer,
-            secure_only,
-            ..
-        } = self;
+impl DiscoveryCliRunners {
+    /// The settings of a CLI securing its `https` connections with `tls`.
+    pub fn new(tls: Tls) -> Self {
+        let http = NetProfileView {
+            tls,
+            proxy: NetProxy::System,
+        };
 
-        let mut pump = Pump::<Discovery, _, _>::new(coroutine, &mut *buffers);
+        let dns = NetProfileView {
+            tls: Tls::default(),
+            proxy: NetProxy::None,
+        };
 
-        loop {
-            let (request, mut answer) = match pump.resume() {
-                PumpState::Yielded { request, answer } => (request, answer),
-                PumpState::Complete(output) => break output,
-            };
+        let view = NetView {
+            profiles: BTreeMap::from([
+                (NetProfile::default(), http),
+                (DISCOVERY_CLI_DNS_PROFILE, dns),
+            ]),
+            connect_timeout: Some(DISCOVERY_DNS_READ_TIMEOUT),
+            read_timeout: Some(DISCOVERY_CLI_READ_TIMEOUT),
+            write_timeout: Some(DISCOVERY_CLI_READ_TIMEOUT),
+            tls_accept: None,
+        };
 
-            let read_timeout = Some(DISCOVERY_READ_TIMEOUT);
-            let dns_read_timeout = Some(DISCOVERY_DNS_READ_TIMEOUT);
-            let timeout = discovery_request_timeout(&request, read_timeout, dns_read_timeout);
-            net.set_connect_timeout(timeout);
-            net.set_write_timeout(timeout);
-
-            match request {
-                DiscoveryYield::Net(NetYield::Connect(mut to)) => {
-                    to.profile = DISCOVERY_DNS_PROFILE;
-                    net.answer(NetYield::Connect(to), answer);
-                }
-                DiscoveryYield::Net(NetYield::Read((handle, None))) => {
-                    let timeout = Some(DISCOVERY_DNS_READ_TIMEOUT);
-                    net.answer(NetYield::Read((handle, timeout)), answer);
-                }
-                DiscoveryYield::Net(ask) => net.answer(ask, answer),
-                DiscoveryYield::Send(params)
-                    if *secure_only && params.request.url.scheme() == "http" =>
-                {
-                    let refused = HttpSendError::UrlUnsupportedScheme(String::from("http"));
-                    answer.reply(DiscoveryOutput::Send(Err(refused)));
-                }
-                DiscoveryYield::Send(params) => {
-                    let send = pin!(layer.send(NET, params));
-                    let mut pump = Pump::<Net, _, _>::new(send, &mut **answer.buffers());
-
-                    let reply = loop {
-                        match pump.resume() {
-                            PumpState::Yielded { request, answer } => net.answer(request, answer),
-                            PumpState::Complete(reply) => break reply,
-                        }
-                    };
-
-                    answer.reply(DiscoveryOutput::Send(reply));
-                }
-                DiscoveryYield::RedirectDecide(params) => {
-                    answer.reply(DiscoveryOutput::RedirectDecide(params.proposed));
-                }
-            }
-        }
+        Self(Arc::new(view))
     }
 }
 
-impl DiscoveryClient for DiscoveryCliHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, DiscoveryClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        DiscoveryClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
+/// One `App` per command, borrowing the shared settings, and a session
+/// opening its DNS connections direct.
+impl DiscoveryComposeRunners for DiscoveryCliRunners {
+    type Runner<'a> = App<'a>;
+
+    fn runner(&self) -> App<'_> {
+        App::new(&*self.0)
     }
 
-    fn resolver(&self) -> &Url {
-        &self.resolver
+    fn session(&self, resolver: Url) -> DiscoverySession {
+        let mut session = DiscoverySession::new(resolver);
+        session.dns_profile = DISCOVERY_CLI_DNS_PROFILE;
+        session
     }
 }

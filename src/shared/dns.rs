@@ -56,7 +56,10 @@ use domain::{
 };
 use io_free::{
     io::Io,
-    net::{Handle, NetEndpoint, NetError, NetProfile},
+    net::{
+        Handle, NetError,
+        connect::{NetEndpoint, NetProfile},
+    },
 };
 use io_http::{
     coroutine::{HttpSendError, HttpSendParams, http_send},

@@ -29,7 +29,7 @@ In text, a config list SHALL print as pimalaya-cli's `columns::Columns`: the hea
 The CLI SHALL parse its command line through pimalaya-cli's `clap::parse`: a command line the grammar refuses exits 2, printing the failure object coded `usage-invalid` on stdout when a `--json` word comes before any `--`, clap's text on stderr otherwise. Any other failure, a logger that cannot start included, SHALL print the failure object and exit 1.
 
 ### Requirement: The binary is a host
-The `pim-discovery` binary SHALL run the compose orchestrator on hosts of its own (pimalaya-stream's `NetHost` with io-http's layer), one per mechanism, never on the library's std client, with the std client's default deadlines (10 s for the connect, the write and each read of a DNS-over-TCP exchange, 60 s for the connect, the handshake, each write and each read of an HTTP exchange), and SHALL enable pimalaya-stream's `rustls-ring` provider.
+The `pim-discovery` binary SHALL run the compose orchestrator on a catalogue of its own (io-free-hosts' blocking net and env modules, `DiscoveryCliRunners`), one `App` per command, its HTTP connections through the environment's proxy and its DNS-over-TCP ones direct, each DNS read waiting 10 s, each HTTP read and write 60 s, and each connect and TLS handshake 10 s, the net module holding one connect deadline for every profile; it SHALL enable io-free-hosts' `rustls-ring` provider.
 
 #### Scenario: A silent resolver
 - GIVEN a resolver accepting the connection and answering nothing

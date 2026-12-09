@@ -26,7 +26,10 @@ fn question(id: u16, name: &str, qtype: u16) -> Vec<u8> {
 }
 
 mod lookups {
-    use io_free::net::{NetConnectTo, NetEndpoint, NetError, NetProfile};
+    use io_free::net::{
+        NetError,
+        connect::{NetConnectTo, NetEndpoint, NetProfile},
+    };
     use io_pim_discovery::{
         client::IO,
         shared::dns::{

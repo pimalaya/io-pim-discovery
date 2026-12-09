@@ -10,11 +10,11 @@
 //! live in the library's cli module, this binary only wires them to the
 //! clap parser, the logger and the printer.
 //!
-//! The binary is an io-free application: each mechanism runs on a host
-//! of its own (the library's cli::host module), pimalaya-stream's
-//! `NetHost` with io-http's layer on it, never on the library's std
-//! client. The `cli` feature enables pimalaya-stream's `rustls-ring`
-//! provider; another provider is enabled on pimalaya-stream beside it.
+//! The binary is an io-free application: each command of the compose
+//! orchestrator runs on an `App` of its own catalogue (the library's
+//! cli::host module), io-free-hosts' blocking net and env modules. The
+//! `cli` feature enables io-free-hosts' `rustls-ring` provider; another
+//! provider is enabled on io-free-hosts beside it.
 //!
 //! A command line clap refuses exits 2, a failure prints the failure
 //! object and exits 1.
@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use io_free_hosts::tls::{Rustls, RustlsCrypto, Tls, TlsProvider, TlsServer};
 use io_pim_discovery::cli::{
     domain::{CalendarCommand, ContactCommand, EmailCommand, FileCommand},
     misc::{AllCommand, AuthCommand},
@@ -38,7 +39,6 @@ use pimalaya_cli::{
     long_version,
     printer::{Printer, StdoutPrinter},
 };
-use pimalaya_stream::tls::{Rustls, RustlsCrypto, Tls, TlsProvider, TlsServer};
 use simd_cpu::SimdCpu;
 
 /// Installs the detected CPU token first, so that every base64 codec
@@ -136,7 +136,6 @@ impl From<TlsFlags> for Tls {
             provider: flags.tls.map(Into::into),
             rustls: Rustls {
                 crypto: flags.rustls_crypto.map(Into::into),
-                alpn: vec!["http/1.1".into()],
             },
             server: flags.tls_cert.map(|cert| TlsServer { cert }),
             client: None,

@@ -13,15 +13,15 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Library and binary
 
-io-pim-discovery is both a library and a CLI: the coroutines and clients are the library, and the `cli` feature adds the `pim-discovery` binary on top, an application running on hosts of its own (src/cli/host.rs), not on the std client. The library targets no_std, except the `autoconfig` mechanism, whose XML parser needs std; the binary is std, as usual.
+io-pim-discovery is both a library and a CLI: the coroutines and their commands are the library, and the `cli` feature adds the `pim-discovery` binary on top, an application running the compose orchestrator on a catalogue of its own (src/cli/host.rs). The library ships no client building its own host and targets no_std, except the `autoconfig` mechanism, whose XML parser needs std; the binary is std, as usual.
 
 ## Feature matrix
 
 Every mechanism sits behind its own feature; the `cli` feature turns on the ones the binary exposes:
 
 ```sh
-cargo build --no-default-features --features rfc6186        # one mechanism, its coroutines and the client trait pair
-cargo build --no-default-features --features rfc6764,std    # a mechanism plus the std client
+cargo build --no-default-features --features rfc6186        # one mechanism, its coroutines and its commands
+cargo build --no-default-features --features rfc6764,std    # a mechanism plus the compose orchestrator
 cargo build --features cli                                  # the full CLI binary
 cargo build --all-features                                  # everything
 ```

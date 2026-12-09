@@ -1,19 +1,25 @@
 //! # PACC client
 //!
-//! Drives [`DiscoveryClientStd`] end-to-end: the client opens its HTTPS
-//! and DNS connections as the lookups need them; the caller only
-//! configures the resolver (and optionally the TLS of the options).
+//! Runs the PACC discovery of a domain on an application catalogue:
+//! io-free-hosts' blocking net and env modules, the HTTPS and DNS
+//! connections opened as the lookups need them; the caller only names the
+//! resolver.
 //!
 //! ```sh
 //! DOMAIN=example.org DNS=1.1.1.1:53 \
-//!   cargo run --example pacc-client \
-//!   --features pacc,std,pimalaya-stream/rustls-ring
+//!   cargo run --example pacc-client --features pacc
 //! ```
 
 use std::env;
 
-use io_pim_discovery::client::{DiscoveryClient, std::DiscoveryClientStd};
+use io_free_hosts::net::view::NetView;
+use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
 use url::Url;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
 
 fn main() {
     env_logger::init();
@@ -22,7 +28,10 @@ fn main() {
     let dns = env::var("DNS").unwrap_or_else(|_| String::from("1.1.1.1:53"));
     let resolver = Url::parse(&format!("tcp://{dns}")).expect("DNS must be `host:port`");
 
-    let mut client = DiscoveryClientStd::new(resolver, Default::default());
-    let output = client.pacc_resolve(&domain).unwrap();
+    let config = NetView::default();
+    let mut app = App::new(&config);
+    let mut session = DiscoverySession::new(resolver);
+
+    let output = app.discovery_pacc_resolve(&mut session, &domain).unwrap();
     println!("{output:#?}");
 }

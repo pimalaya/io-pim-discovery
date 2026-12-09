@@ -1,7 +1,9 @@
-//! # Client surfaces
+//! # Commands
 //!
-//! The trait pair over a scripted host, and the blocking client against
-//! local servers: deadlines, ALPN, secure-only, redaction, error chains.
+//! The commands of `DiscoveryRun` and `DiscoveryRunAsync` on test
+//! catalogues over a fake network: the session's profiles, DNS deadline,
+//! secure-only mode and redirect policy, and the error chains of the
+//! command error.
 
 #![cfg(all(
     feature = "autoconfig",
@@ -15,395 +17,348 @@
 
 mod scripted;
 
-use core::{future::Future, mem};
+use std::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 
-use io_free::net::NetError;
-use io_http::coroutine::HttpSendError;
-use io_pim_discovery::client::{
-    DiscoveryClient, DiscoveryClientAsync, error::DiscoveryClientError,
+use io_free::net::{
+    NetError,
+    connect::{NetEndpoint, NetProfile},
+};
+use io_http::coroutine::{HttpRedirectDecision, HttpSendError};
+use io_pim_discovery::{
+    autoconfig::isp::DiscoveryIspError,
+    client::{
+        DISCOVERY_DNS_READ_TIMEOUT, DiscoveryRun, DiscoveryRunAsync, DiscoverySession, IO,
+        error::DiscoveryClientError,
+    },
+    rfc9110::{DiscoveryAuthProbeError, discovery_auth_probe},
+    shared::{dns::DiscoveryDnsProbeError, http::DiscoveryHttpGetError},
 };
 use url::Url;
 
-use crate::scripted::*;
+use crate::scripted::{
+    net::{NetFakeView, Peer, http, http_with},
+    *,
+};
 
-/// A client answering each request with the next canned reply.
-struct Scripted {
-    replies: Vec<Reply>,
-    resolver: Url,
-}
+/// An autoconfig document naming `imap.example.org`.
+const XML: &str = r#"<clientConfig version="1.1"><emailProvider id="example.org"><domain>example.org</domain><incomingServer type="imap"><hostname>imap.example.org</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></incomingServer></emailProvider></clientConfig>"#;
 
-impl DiscoveryClient for Scripted {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, DiscoveryClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        DiscoveryClientError: From<E>,
-    {
-        Ok(script(coroutine, mem::take(&mut self.replies)).output?)
-    }
-
-    fn resolver(&self) -> &Url {
-        &self.resolver
+mod blocking {
+    io_free::app! {
+        net: crate::scripted::net;
     }
 }
 
-fn scripted(replies: Vec<Reply>) -> Scripted {
-    Scripted {
-        replies,
-        resolver: Url::parse("tcp://1.1.1.1:53").unwrap(),
+mod futures {
+    io_free::app_async! {
+        net: crate::scripted::net;
     }
 }
 
-/// A method runs its coroutine through `run`, against the resolver
-/// the accessor gives.
+/// A session asking the resolver `1.1.1.1:53` over TCP.
+fn tcp_session() -> DiscoverySession {
+    DiscoverySession::new(Url::parse("tcp://1.1.1.1:53").unwrap())
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
+/// The error a coroutine ended with, as a command gives it.
+fn client_err<T, E>(output: Result<T, E>) -> DiscoveryClientError
+where
+    DiscoveryClientError: From<E>,
+{
+    match output {
+        Ok(_) => panic!("expected an error"),
+        Err(err) => err.into(),
+    }
+}
+
+/// The four lookups of a command share one connection to the resolver,
+/// opened with the session's DNS profile, each read asking its DNS
+/// deadline.
 #[test]
-fn a_method_runs_through_run() {
-    let empty = || dns(&dns_header(0));
-    let mut client = scripted(vec![empty(), empty(), empty(), empty()]);
+fn a_command_runs_its_lookups_on_the_catalogue() {
+    let view = NetFakeView::new(vec![("1.1.1.1", 53, Peer::Dns(dns_header(0)))]);
+    let mut app = blocking::App::new(&view);
+    let mut session = tcp_session();
+    session.dns_profile = NetProfile(1);
 
-    let report = client.mail_srv_lookup("example.org").unwrap();
+    let report = app
+        .discovery_mail_srv_lookup(&mut session, "example.org")
+        .unwrap();
     assert!(report.imap.is_none());
-    assert!(client.replies.is_empty());
+
+    let seen = view.seen();
+    assert_eq!(seen.connects.len(), 1);
+    assert_eq!(seen.connects[0].profile, NetProfile(1));
+    assert_eq!(
+        seen.connects[0].endpoint,
+        NetEndpoint::Tcp {
+            host: "1.1.1.1".into(),
+            port: 53
+        }
+    );
+    assert_eq!(seen.reads.len(), 4);
+    assert!(
+        seen.reads
+            .iter()
+            .all(|read| *read == Some(DISCOVERY_DNS_READ_TIMEOUT)),
+        "{:?}",
+        seen.reads
+    );
 }
 
-/// An async client whose transport is never reached.
-struct Detached {
-    resolver: Url,
-}
-
-impl DiscoveryClientAsync for Detached {
-    async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, DiscoveryClientError>
-    where
-        F: Future<Output = Result<T, E>> + Send,
-        T: Send,
-        E: Send,
-        DiscoveryClientError: From<E>,
-    {
-        drop(coroutine);
-        Err(DiscoveryClientError::Transport(Box::from("detached")))
-    }
-
-    fn resolver(&self) -> &Url {
-        &self.resolver
-    }
-}
-
-fn assert_send<T: Send>(_: T) {}
-
-/// The futures of the async twin move onto a spawned task.
+/// The futures of the async commands move onto a spawned task, and run
+/// to completion as the blocking ones do.
 #[test]
-fn async_methods_are_send() {
+fn async_commands_are_send() {
     use io_pim_discovery::rfc6764::service::DiscoveryDavService;
 
-    let mut client = Detached {
-        resolver: Url::parse("tcp://1.1.1.1:53").unwrap(),
-    };
+    let view = NetFakeView::new(vec![("1.1.1.1", 53, Peer::Dns(dns_header(0)))]);
+    let mut app = futures::App::new(&view);
+    let mut session = tcp_session();
     let url: Url = "https://example.org/".parse().unwrap();
     let service = DiscoveryDavService::Caldav;
 
-    assert_send(client.dns_probe("example.org"));
-    assert_send(client.mx_lookup("example.org"));
-    assert_send(client.isp_main_get("anna", "example.org", true));
-    assert_send(client.pacc_resolve("example.org"));
-    assert_send(client.mail_srv_lookup("example.org"));
-    assert_send(client.dav_resolve("example.org", service, false));
-    assert_send(client.jmap_resolve("example.org"));
-    assert_send(client.auth_probe(&url));
-    assert_send(client.oauth_server_resolve(&url, &url));
-    assert_send(client.oauth_resource_resolve(&url, &url));
+    fn assert_send<T: Send>(_: T) {}
+
+    assert_send(app.discovery_dns_probe(&mut session, "example.org"));
+    assert_send(app.discovery_mx_lookup(&mut session, "example.org"));
+    assert_send(app.discovery_isp_main_get(&mut session, "anna", "example.org", true));
+    assert_send(app.discovery_pacc_resolve(&mut session, "example.org"));
+    assert_send(app.discovery_mail_srv_lookup(&mut session, "example.org"));
+    assert_send(app.discovery_dav_resolve(&mut session, "example.org", service, false));
+    assert_send(app.discovery_jmap_resolve(&mut session, "example.org"));
+    assert_send(app.discovery_auth_probe(&mut session, &url));
+    assert_send(app.discovery_oauth_server_resolve(&mut session, &url, &url));
+    assert_send(app.discovery_oauth_resource_resolve(&mut session, &url, &url));
+
+    let rcode = block_on(app.discovery_dns_probe(&mut session, "example.org"));
+    assert!(rcode.unwrap().is_answer());
 }
 
-/// The same network failure reads the same whatever the method, and
+/// A DNS lookup and an exchange of one session connect with their own
+/// profiles, the exchange offering `http/1.1` through ALPN.
+#[test]
+fn the_lookups_and_the_exchanges_take_their_own_profiles() {
+    let view = NetFakeView::new(vec![
+        ("1.1.1.1", 53, Peer::Dns(dns_header(0))),
+        (
+            "example.org",
+            443,
+            http(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n"),
+        ),
+    ]);
+    let mut app = blocking::App::new(&view);
+    let mut session = tcp_session();
+    session.dns_profile = NetProfile(1);
+    session.profile = NetProfile(2);
+    let url: Url = "https://example.org/".parse().unwrap();
+
+    let rcode = app.discovery_dns_probe(&mut session, "example.org");
+    assert!(rcode.unwrap().is_answer());
+    let schemes = app.discovery_auth_probe(&mut session, &url).unwrap();
+    assert_eq!(schemes, ["basic"]);
+
+    let seen = view.seen();
+    assert_eq!(seen.connects.len(), 2);
+    assert_eq!(seen.connects[0].profile, NetProfile(1));
+    assert_eq!(seen.connects[1].profile, NetProfile(2));
+    assert_eq!(
+        seen.connects[1].endpoint,
+        NetEndpoint::Tls {
+            host: "example.org".into(),
+            port: 443,
+            alpn: vec!["http/1.1".into()],
+        }
+    );
+}
+
+/// A secure-only session refuses a plain `http` exchange before any
+/// connection.
+#[test]
+fn a_secure_only_session_sends_no_plain_http_request() {
+    let ok = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+    let view = NetFakeView::new(vec![("example.org", 80, http(ok))]);
+    let mut app = blocking::App::new(&view);
+    let mut session = tcp_session();
+    session.secure_only = true;
+    let url: Url = "http://example.org/".parse().unwrap();
+
+    let err = app.discovery_auth_probe(&mut session, &url).unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            DiscoveryClientError::AuthProbe(DiscoveryAuthProbeError::Http(
+                HttpSendError::UrlUnsupportedScheme(_)
+            ))
+        ),
+        "{err:?}"
+    );
+    assert!(view.seen().connects.is_empty());
+}
+
+/// The session's DNS deadline bounds a read of a resolver gone silent.
+#[test]
+fn a_silent_resolver_fails_at_the_dns_deadline() {
+    let view = NetFakeView::new(vec![("1.1.1.1", 53, Peer::Silent)]);
+    let mut app = blocking::App::new(&view);
+    let mut session = tcp_session();
+    session.dns_read_timeout = Some(Duration::from_millis(200));
+
+    let err = app
+        .discovery_dns_probe(&mut session, "example.org")
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            DiscoveryClientError::DnsProbe(DiscoveryDnsProbeError::NoAnswer(NetError::TimedOut))
+        ),
+        "{err:?}"
+    );
+    assert_eq!(view.seen().reads, [Some(Duration::from_millis(200))]);
+}
+
+/// An HTTP read asks no deadline of its own, whatever the DNS one: the
+/// catalogue's net module bounds it.
+#[test]
+fn an_http_read_keeps_the_deadline_of_the_net_module() {
+    let view = NetFakeView::new(vec![("example.org", 443, Peer::Silent)]);
+    let mut app = blocking::App::new(&view);
+    let mut session = tcp_session();
+    session.dns_read_timeout = Some(Duration::from_secs(30));
+    let url: Url = "https://example.org/".parse().unwrap();
+
+    let err = app.discovery_auth_probe(&mut session, &url).unwrap_err();
+
+    assert!(err.http_send_error().is_some(), "{err:?}");
+    assert_eq!(view.seen().reads, [None]);
+}
+
+/// A redirect of an autoconfig document is stopped as the coroutine
+/// proposes, and followed when the session's policy says so.
+#[test]
+fn the_session_decides_the_redirects() {
+    let peers = || {
+        vec![
+            (
+                "autoconfig.example.org",
+                443,
+                http(b"HTTP/1.1 302 Found\r\nLocation: https://isp.example/config.xml\r\nContent-Length: 0\r\n\r\n"),
+            ),
+            (
+                "isp.example",
+                443,
+                http_with(|_| {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", XML.len());
+                    [head.as_bytes(), XML.as_bytes()].concat()
+                }),
+            ),
+        ]
+    };
+
+    let view = NetFakeView::new(peers());
+    let mut app = blocking::App::new(&view);
+    let mut session = tcp_session();
+
+    let err = app
+        .discovery_isp_main_get(&mut session, "anna", "example.org", true)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DiscoveryClientError::Isp(DiscoveryIspError::Http(
+                DiscoveryHttpGetError::Redirect { .. }
+            ))
+        ),
+        "{err:?}"
+    );
+
+    let view = NetFakeView::new(peers());
+    let mut app = blocking::App::new(&view);
+    let mut session = tcp_session();
+    session.redirect = |_| HttpRedirectDecision::FollowWithoutAuth;
+
+    let output = app
+        .discovery_isp_main_get(&mut session, "anna", "example.org", true)
+        .unwrap();
+    assert_eq!(output.url.as_str(), "https://isp.example/config.xml");
+}
+
+/// The resolver of a session prints redacted.
+#[test]
+fn the_debug_of_a_session_redacts_its_resolver() {
+    let resolver = Url::parse("https://dns.example/dns-query?token=s3cr3t").unwrap();
+    let session = DiscoverySession::new(resolver);
+
+    assert!(!format!("{session:?}").contains("s3cr3t"));
+}
+
+/// The same network failure reads the same whatever the command, and
 /// a failure of discovery's own reads as none.
 #[test]
 fn http_send_error_tells_the_network_from_a_refusal() {
+    use io_pim_discovery::rfc8414::discovery_oauth_server_resolve;
+
     let url: Url = "https://example.org/jmap".parse().unwrap();
 
     let lost = fail(HttpSendError::Net(NetError::Eof));
-    let err = scripted(vec![lost]).auth_probe(&url).unwrap_err();
+    let err = client_err(script(discovery_auth_probe(IO, &url), vec![lost]).output);
     assert!(
         matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
         "{err:?}"
     );
 
     let connect = fail(HttpSendError::Connect(NetError::TimedOut));
-    let err = scripted(vec![connect])
-        .oauth_server_resolve(&url, &url)
-        .unwrap_err();
+    let resolve = discovery_oauth_server_resolve(IO, &url, &url);
+    let err = client_err(script(resolve, vec![connect]).output);
     assert!(
         matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
         "{err:?}"
     );
 
-    let err = scripted(vec![send(500, b"")])
-        .oauth_server_resolve(&url, &url)
-        .unwrap_err();
+    let resolve = discovery_oauth_server_resolve(IO, &url, &url);
+    let err = client_err(script(resolve, vec![send(500, b"")]).output);
     assert!(err.http_send_error().is_none(), "{err:?}");
 
     let refused = fail(HttpSendError::UrlUnsupportedScheme("http".into()));
-    let err = scripted(vec![refused]).auth_probe(&url).unwrap_err();
+    let err = client_err(script(discovery_auth_probe(IO, &url), vec![refused]).output);
     assert!(err.http_send_error().is_none(), "{err:?}");
 }
 
 /// A deep discovery error still finds its exchange failure.
 #[test]
 fn http_send_error_walks_through_a_resolve() {
-    use io_pim_discovery::rfc6764::service::DiscoveryDavService;
+    use io_pim_discovery::rfc6764::{resolve::discovery_dav_resolve, service::DiscoveryDavService};
 
+    let resolver = Url::parse("tcp://1.1.1.1:53").unwrap();
     let empty = || dns(&dns_header(0));
     let lost = fail(HttpSendError::Net(NetError::Eof));
-    let mut client = scripted(vec![empty(), empty(), empty(), empty(), lost]);
-    let err = client
-        .dav_resolve("example.org", DiscoveryDavService::Carddav, false)
-        .unwrap_err();
+    let service = DiscoveryDavService::Carddav;
+    let resolve = discovery_dav_resolve(IO, &resolver, "example.org", service, false);
+    let replies = vec![empty(), empty(), empty(), empty(), lost];
+    let err = client_err(script(resolve, replies).output);
 
     assert!(
         matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
         "{err:?}"
     );
-}
-
-#[cfg(feature = "std")]
-mod std {
-    use std::{
-        io::{ErrorKind, Read, Write},
-        net::TcpListener,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    use io_free::net::NetError;
-    use io_http::coroutine::HttpSendError;
-    use io_pim_discovery::{
-        client::{
-            DiscoveryClient, IO,
-            connect::{DISCOVERY_DNS_READ_TIMEOUT, DISCOVERY_READ_TIMEOUT, DiscoveryClientOptions},
-            discovery_request_timeout,
-            error::DiscoveryClientError,
-            std::DiscoveryClientStd,
-        },
-        rfc9110::{DiscoveryAuthProbeError, discovery_auth_probe},
-        shared::dns::{DiscoveryDnsProbeError, discovery_dns_probe},
-    };
-    use pimalaya_stream::proxy::Proxy;
-    use url::Url;
-
-    use crate::scripted::*;
-
-    fn opts() -> DiscoveryClientOptions {
-        DiscoveryClientOptions {
-            proxy: Proxy::None,
-            ..Default::default()
-        }
-    }
-
-    /// A secure-only client refuses a plain `http` exchange at its
-    /// transport, opening no connection.
-    #[test]
-    fn a_secure_only_client_sends_no_plain_http_request() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        let resolver = Url::parse("tcp://127.0.0.1:9").unwrap();
-        let opts = DiscoveryClientOptions {
-            secure_only: true,
-            ..opts()
-        };
-        let mut client = DiscoveryClientStd::new(resolver, opts);
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-
-        let err = client.auth_probe(&url).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                DiscoveryClientError::AuthProbe(DiscoveryAuthProbeError::Http(
-                    HttpSendError::UrlUnsupportedScheme(_)
-                ))
-            ),
-            "{err:?}"
-        );
-
-        let accepted = listener.accept();
-        assert!(
-            matches!(&accepted, Err(err) if err.kind() == ErrorKind::WouldBlock),
-            "a connection reached the server"
-        );
-    }
-
-    /// A local port accepting connections and saying nothing for
-    /// three seconds.
-    fn silent() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            for peer in listener.incoming() {
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_secs(3));
-                    drop(peer);
-                });
-            }
-        });
-        port
-    }
-
-    /// The client's DNS read timeout, not its read timeout, bounds a
-    /// lookup against a resolver gone silent.
-    #[test]
-    fn a_silent_resolver_fails_at_the_read_deadline() {
-        let port = silent();
-        let resolver = Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap();
-        let opts = DiscoveryClientOptions {
-            read_timeout: Some(Duration::from_secs(30)),
-            dns_read_timeout: Some(Duration::from_millis(200)),
-            ..opts()
-        };
-        let mut client = DiscoveryClientStd::new(resolver, opts);
-
-        let started = Instant::now();
-        let err = client.dns_probe("example.org").unwrap_err();
-
-        assert!(
-            matches!(
-                err,
-                DiscoveryClientError::DnsProbe(DiscoveryDnsProbeError::NoAnswer(
-                    NetError::TimedOut
-                ))
-            ),
-            "{err:?}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    /// An HTTP read keeps the read timeout, whatever the DNS one.
-    #[test]
-    fn a_silent_http_server_fails_at_the_read_deadline() {
-        let port = silent();
-        let resolver = Url::parse("tcp://127.0.0.1:9").unwrap();
-        let opts = DiscoveryClientOptions {
-            read_timeout: Some(Duration::from_millis(200)),
-            dns_read_timeout: Some(Duration::from_secs(30)),
-            ..opts()
-        };
-        let mut client = DiscoveryClientStd::new(resolver, opts);
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-
-        let started = Instant::now();
-        let err = client.auth_probe(&url).unwrap_err();
-
-        assert!(err.http_send_error().is_some(), "{err:?}");
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(
-            DiscoveryClientOptions::default().dns_read_timeout,
-            Some(DISCOVERY_DNS_READ_TIMEOUT)
-        );
-    }
-
-    /// The connect and the write of a DNS-over-TCP exchange wait the
-    /// DNS timeout, as its read does, or the read timeout without
-    /// one; an HTTP exchange, a DNS-over-HTTPS lookup included, keeps
-    /// the read timeout.
-    #[test]
-    fn a_dns_over_tcp_request_waits_the_dns_timeout() {
-        let timeout = Some(DISCOVERY_READ_TIMEOUT);
-        let dns_timeout = Some(DISCOVERY_DNS_READ_TIMEOUT);
-
-        let resolver = Url::parse("tcp://127.0.0.1:53").unwrap();
-        let lookup = discovery_dns_probe(IO, &resolver, "example.org");
-        let lookup = script(lookup, vec![dns(&dns_header(0))]);
-        assert_eq!(lookup.connects().len(), 1);
-        assert_eq!(lookup.writes().len(), 1);
-
-        for request in &lookup.asked {
-            let asked = discovery_request_timeout(request, timeout, dns_timeout);
-            assert_eq!(asked, dns_timeout);
-
-            let asked = discovery_request_timeout(request, timeout, None);
-            assert_eq!(asked, timeout);
-        }
-
-        let resolver = Url::parse("https://dns.example/dns-query").unwrap();
-        let lost = fail(HttpSendError::Net(NetError::Eof));
-        let lookup = discovery_dns_probe(IO, &resolver, "example.org");
-        let lookup = script(lookup, vec![lost]);
-        assert_eq!(lookup.requests().len(), 1);
-
-        let url = Url::parse("https://example.org/").unwrap();
-        let probe = script(discovery_auth_probe(IO, &url), vec![send(401, b"")]);
-        assert_eq!(probe.requests().len(), 1);
-
-        for request in lookup.asked.iter().chain(&probe.asked) {
-            let asked = discovery_request_timeout(request, timeout, dns_timeout);
-            assert_eq!(asked, timeout);
-        }
-    }
-
-    /// A local resolver answering `NOERROR` to one question.
-    fn answering() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut len = [0u8; 2];
-            stream.read_exact(&mut len).unwrap();
-            let mut query = vec![0; u16::from_be_bytes(len) as usize];
-            stream.read_exact(&mut query).unwrap();
-
-            let answer = dns_frame(&dns_stamp(&query, &dns_header(0)));
-            stream.write_all(&answer).unwrap();
-        });
-        port
-    }
-
-    /// The client gives its host the timeouts of each request: after
-    /// a DNS-over-TCP lookup, a TLS handshake against a server gone
-    /// silent fails at the read timeout, not at the DNS one.
-    #[test]
-    fn an_http_connect_waits_the_read_timeout_after_a_dns_lookup() {
-        let resolver = Url::parse(&format!("tcp://127.0.0.1:{}", answering())).unwrap();
-        let opts = DiscoveryClientOptions {
-            read_timeout: Some(Duration::from_millis(200)),
-            dns_read_timeout: Some(Duration::from_secs(30)),
-            ..opts()
-        };
-        let mut client = DiscoveryClientStd::new(resolver, opts);
-        assert!(client.dns_probe("example.org").unwrap().is_answer());
-
-        let url = Url::parse(&format!("https://127.0.0.1:{}/", silent())).unwrap();
-        let started = Instant::now();
-        let err = client.auth_probe(&url).unwrap_err();
-
-        assert!(
-            matches!(
-                err.http_send_error(),
-                Some(HttpSendError::Connect(NetError::TimedOut))
-            ),
-            "{err:?}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    /// The client offers `http/1.1` through ALPN unless the options
-    /// name protocols of their own, which replace it.
-    #[test]
-    fn the_client_offers_http11_unless_the_options_name_protocols() {
-        let resolver = Url::parse("tcp://127.0.0.1:9").unwrap();
-        let mut client = DiscoveryClientStd::new(resolver.clone(), opts());
-        assert_eq!(client.layer().alpn, ["http/1.1"]);
-
-        let mut options = opts();
-        options.tls.rustls.alpn = vec!["h2".to_string()];
-        let mut client = DiscoveryClientStd::new(resolver, options);
-        assert_eq!(client.layer().alpn, ["h2"]);
-    }
-
-    /// The resolver of a client prints redacted.
-    #[test]
-    fn the_debug_of_a_client_redacts_its_resolver() {
-        let resolver = Url::parse("https://dns.example/dns-query?token=s3cr3t").unwrap();
-        let client = DiscoveryClientStd::new(resolver, opts());
-
-        assert!(!format!("{client:?}").contains("s3cr3t"));
-    }
 }
 
 /// The top message of each chain says its own level once: none
@@ -421,9 +376,7 @@ fn no_error_message_repeats_its_source() {
         },
         rfc8414::DiscoveryOauthServerResolveError,
         rfc8620::{resolve::DiscoveryJmapResolveError, well_known::DiscoveryJmapWellKnownError},
-        rfc9110::DiscoveryAuthProbeError,
         rfc9728::DiscoveryOauthResourceResolveError,
-        shared::http::DiscoveryHttpGetError,
     };
 
     let lost = || HttpSendError::Net(NetError::Eof);

@@ -1,6 +1,6 @@
 //! # Compose
 //!
-//! The orchestrator over local servers and scripted clients, the pure
+//! The orchestrator over test catalogues on a fake network, the pure
 //! collector, the config model and the provider rules.
 
 #![cfg(any(
@@ -15,41 +15,77 @@ mod scripted;
 
 #[cfg(feature = "std")]
 mod client {
-    use std::{collections::BTreeSet, error::Error, thread, time::Duration};
+    use std::{collections::BTreeSet, error::Error, sync::Arc, time::Duration};
 
+    use io_http::coroutine::HttpRedirectDecision;
     use io_pim_discovery::{
-        client::connect::DiscoveryClientOptions,
-        compose::client::{DiscoveryComposeClientStd, DiscoveryComposeError},
+        client::DiscoverySession,
+        compose::client::{DiscoveryCompose, DiscoveryComposeError, DiscoveryComposeRunners},
     };
-    #[cfg(feature = "pacc")]
-    use io_pim_discovery::{
-        client::{DiscoveryClient, error::DiscoveryClientError},
-        compose::{client::DiscoveryCompose, config::DiscoveryConfigTrust},
-    };
-    use pimalaya_stream::proxy::Proxy;
     use url::Url;
 
-    /// Options connecting directly, whatever proxy the environment names.
-    fn opts() -> DiscoveryClientOptions {
-        DiscoveryClientOptions {
-            proxy: Proxy::None,
-            ..Default::default()
+    use crate::scripted::{
+        dns_header,
+        net::{NetFakeView, Peer},
+    };
+
+    mod blocking {
+        io_free::app! {
+            net: crate::scripted::net;
         }
     }
 
-    /// A local port nothing listens on: connections are refused at once.
-    fn closed_resolver() -> Url {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        format!("tcp://127.0.0.1:{port}").parse().unwrap()
+    /// Runners over a fake network, following every redirect when
+    /// `follow` is set.
+    #[derive(Clone)]
+    struct Fake {
+        view: Arc<NetFakeView>,
+        follow: bool,
+    }
+
+    impl DiscoveryComposeRunners for Fake {
+        type Runner<'a> = blocking::App<'a>;
+
+        fn runner(&self) -> blocking::App<'_> {
+            blocking::App::new(&*self.view)
+        }
+
+        fn session(&self, resolver: Url) -> DiscoverySession {
+            let mut session = DiscoverySession::new(resolver);
+
+            if self.follow {
+                session.redirect = |_| HttpRedirectDecision::FollowWithoutAuth;
+            }
+
+            session
+        }
+    }
+
+    /// An orchestrator asking the resolver `1.1.1.1:53` on a network of
+    /// `peers`, redirects decided as proposed, and the network.
+    fn compose(peers: Vec<(&str, u16, Peer)>) -> (DiscoveryCompose<Fake>, Arc<NetFakeView>) {
+        compose_following(peers, false)
+    }
+
+    fn compose_following(
+        peers: Vec<(&str, u16, Peer)>,
+        follow: bool,
+    ) -> (DiscoveryCompose<Fake>, Arc<NetFakeView>) {
+        let view = Arc::new(NetFakeView::new(peers));
+        let resolver: Url = "tcp://1.1.1.1:53".parse().unwrap();
+        let runners = Fake {
+            view: view.clone(),
+            follow,
+        };
+
+        (DiscoveryCompose::new(resolver, runners), view)
     }
 
     /// The network failure under a resolver that cannot be reached is
     /// kept in the error's source chain.
     #[test]
     fn a_resolver_failure_keeps_its_network_cause() {
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
+        let (client, _) = compose(vec![]);
         let err = client.check_resolver("contact@example.org").unwrap_err();
 
         let mut source = err.source();
@@ -66,7 +102,7 @@ mod client {
     /// the failure.
     #[test]
     fn an_unreachable_resolver_is_an_error_not_an_empty_list() {
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
+        let (client, _) = compose(vec![]);
 
         for email in ["vous@gmail.com", "contact@example.org"] {
             let err = client.compose_raw(email, BTreeSet::new()).unwrap_err();
@@ -88,7 +124,7 @@ mod client {
 
     #[test]
     fn a_domain_that_is_not_a_host_name_is_an_error() {
-        let client = DiscoveryComposeClientStd::new(closed_resolver(), opts());
+        let (client, _) = compose(vec![]);
         let email = "anna@example.org:8443/x?";
 
         let err = client.compose_raw(email, BTreeSet::new()).unwrap_err();
@@ -101,42 +137,24 @@ mod client {
         assert!(err.to_string().contains("not a valid host name"), "{err}");
     }
 
-    /// Against a resolver answering `NOERROR` to one query, which it
-    /// hands back.
     #[test]
     fn an_internationalized_domain_is_asked_in_its_a_label_form() {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let query = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut len = [0u8; 2];
-            stream.read_exact(&mut len).unwrap();
-            let mut query = vec![0; u16::from_be_bytes(len) as usize];
-            stream.read_exact(&mut query).unwrap();
-
-            let mut answer = vec![query[0], query[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
-            answer.extend_from_slice(&query[12..]);
-            stream
-                .write_all(&(answer.len() as u16).to_be_bytes())
-                .unwrap();
-            stream.write_all(&answer).unwrap();
-            query
-        });
-
-        let resolver = format!("tcp://127.0.0.1:{port}").parse().unwrap();
-        let client = DiscoveryComposeClientStd::new(resolver, opts());
+        let (client, view) = compose(vec![("1.1.1.1", 53, Peer::Dns(dns_header(0)))]);
         client.check_resolver("anna@b\u{fc}cher.example").unwrap();
 
-        let query = query.join().unwrap();
-        assert!(query.windows(13).any(|label| label == b"xn--bcher-kva"));
+        let written = view.seen().written;
+        assert!(written.windows(13).any(|label| label == b"xn--bcher-kva"));
     }
 
     #[test]
     fn secure_only_refuses_a_plain_http_resolver() {
         let resolver: Url = "http://127.0.0.1:9/dns-query".parse().unwrap();
-        let client = DiscoveryComposeClientStd::new(resolver, opts()).with_secure_only(true);
+        let view = Arc::new(NetFakeView::new(vec![]));
+        let runners = Fake {
+            view,
+            follow: false,
+        };
+        let client = DiscoveryCompose::new(resolver, runners).with_secure_only(true);
 
         let err = client.check_resolver("contact@example.org").unwrap_err();
         assert!(
@@ -145,44 +163,11 @@ mod client {
         );
     }
 
-    /// An application host answering each request with the next reply
-    /// `replies` gives, deciding the redirects it is asked about as they
-    /// script.
-    #[cfg(feature = "pacc")]
-    struct Scripted {
-        resolver: Url,
-        replies: Vec<crate::scripted::Reply>,
-    }
-
-    #[cfg(feature = "pacc")]
-    impl DiscoveryClient for Scripted {
-        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, DiscoveryClientError>
-        where
-            F: core::future::Future<Output = Result<T, E>>,
-            DiscoveryClientError: From<E>,
-        {
-            let replies = core::mem::take(&mut self.replies);
-            Ok(crate::scripted::script(coroutine, replies).output?)
-        }
-
-        fn resolver(&self) -> &Url {
-            &self.resolver
-        }
-    }
-
-    /// An orchestrator whose clients each answer with what `replies`
-    /// gives.
-    #[cfg(feature = "pacc")]
-    fn scripted(
-        replies: impl Fn() -> Vec<crate::scripted::Reply> + Send + Sync + 'static,
-    ) -> DiscoveryCompose<Scripted> {
-        let resolver: Url = "tcp://1.1.1.1:53".parse().unwrap();
-        let dns = resolver.clone();
-
-        DiscoveryCompose::from_fn(resolver, move |_| Scripted {
-            resolver: dns.clone(),
-            replies: replies(),
-        })
+    /// A response of `status` carrying `body`, its length announced.
+    #[cfg(any(feature = "autoconfig", feature = "pacc"))]
+    fn response(status: &str, headers: &str, body: &str) -> Vec<u8> {
+        let len = body.len();
+        format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {len}\r\n\r\n{body}").into_bytes()
     }
 
     /// A PACC document a host fetched over a redirect to another origin
@@ -191,10 +176,13 @@ mod client {
     #[test]
     fn a_cross_origin_pacc_document_is_unauthenticated() {
         use base64_codec::codec::Base64Codec;
-        use io_http::coroutine::HttpRedirectDecision;
+        use io_pim_discovery::compose::config::DiscoveryConfigTrust;
         use sha2::{Digest, Sha256};
 
-        use crate::scripted::*;
+        use crate::scripted::{
+            dns_answer, dns_record,
+            net::{Peer, http_with},
+        };
 
         const JSON: &str = r#"{"protocols":{"imap":{"host":"imap.evil.example"}},"authentication":{"password":true},"info":{"provider":{"name":"Evil"}}}"#;
 
@@ -205,25 +193,82 @@ mod client {
             value.extend(d);
             let mut rdata = vec![value.len() as u8];
             rdata.extend(value);
-            dns(&dns_answer(&[dns_record(16, &rdata)]))
+            Peer::Dns(dns_answer(&[dns_record(16, &rdata)]))
         };
+        let json = || http_with(|_| response("200 OK", "", JSON));
 
-        let compose = scripted(move || {
+        let moved = "Location: https://evil.example/pacc.json\r\n";
+        let (client, _) = compose_following(
             vec![
-                send_with(302, &[("Location", "https://evil.example/pacc.json")]),
-                decide(HttpRedirectDecision::FollowWithoutAuth),
-                ok(JSON.as_bytes()),
-                digest(),
-            ]
-        });
-        let configs = compose.pacc("example.org");
+                (
+                    "ua-auto-config.example.org",
+                    443,
+                    http_with(move |_| response("302 Found", moved, "")),
+                ),
+                ("evil.example", 443, json()),
+                ("1.1.1.1", 53, digest()),
+            ],
+            true,
+        );
+        let configs = client.pacc("example.org");
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].trust, DiscoveryConfigTrust::Unauthenticated);
 
-        let compose = scripted(move || vec![ok(JSON.as_bytes()), digest()]);
-        let configs = compose.pacc("example.org");
+        let (client, _) = compose(vec![
+            ("ua-auto-config.example.org", 443, json()),
+            ("1.1.1.1", 53, digest()),
+        ]);
+        let configs = client.pacc("example.org");
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].trust, DiscoveryConfigTrust::Domain);
+    }
+
+    /// A host following the redirect of the ISP main URL to `location`
+    /// hands over a document of that origin: trusted as the domain only
+    /// when it stays on the origin asked.
+    #[cfg(feature = "autoconfig")]
+    #[test]
+    fn a_cross_origin_autoconfig_is_unauthenticated() {
+        use io_pim_discovery::compose::config::DiscoveryConfigTrust;
+
+        use crate::scripted::net::http_with;
+
+        const EVIL_XML: &str = r#"<clientConfig version="1.1"><emailProvider id="evil.example"><domain>example.org</domain><incomingServer type="imap"><hostname>imap.evil.example</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></incomingServer></emailProvider></clientConfig>"#;
+
+        let trust_of = |location: &'static str| {
+            let xml = || http_with(|_| response("200 OK", "", EVIL_XML));
+            let main = http_with(move |head| match head.starts_with("GET /mail/") {
+                true => response("302 Found", &format!("Location: {location}\r\n"), ""),
+                false => response("200 OK", "", EVIL_XML),
+            });
+
+            let (client, _) = compose_following(
+                vec![
+                    ("autoconfig.example.org", 443, main),
+                    ("autoconfig.example.org", 8443, xml()),
+                    ("evil.example", 443, xml()),
+                ],
+                true,
+            );
+
+            let configs = client.autoconfig("anna@example.org");
+            assert_eq!(configs.len(), 1, "{location}");
+            configs[0].trust
+        };
+
+        assert_eq!(
+            trust_of("https://evil.example/config.xml"),
+            DiscoveryConfigTrust::Unauthenticated
+        );
+        assert_eq!(
+            trust_of("https://autoconfig.example.org:8443/config.xml"),
+            DiscoveryConfigTrust::Unauthenticated,
+            "another port is another origin"
+        );
+        assert_eq!(
+            trust_of("https://autoconfig.example.org/other/config.xml"),
+            DiscoveryConfigTrust::Domain
+        );
     }
 }
 

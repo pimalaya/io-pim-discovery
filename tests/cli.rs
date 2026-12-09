@@ -1,6 +1,6 @@
 //! # CLI
 //!
-//! The binary's printed output and its host.
+//! The binary's printed output and its catalogue.
 
 #![cfg(feature = "cli")]
 
@@ -61,17 +61,18 @@ mod host {
         time::{Duration, Instant},
     };
 
+    use io_free_hosts::tls::Tls;
     use io_pim_discovery::{
-        cli::{common::DiscoveryCliCompose, host::DiscoveryCliHost},
-        client::{DiscoveryClient, connect::DISCOVERY_DNS_READ_TIMEOUT},
-        compose::client::DiscoveryCompose,
+        cli::host::DiscoveryCliRunners,
+        client::{DISCOVERY_DNS_READ_TIMEOUT, DiscoveryRun},
+        compose::client::{DiscoveryCompose, DiscoveryComposeRunners},
     };
     use url::Url;
 
-    /// The host speaks DNS over TCP to a loopback resolver answering
+    /// The catalogue speaks DNS over TCP to a loopback resolver answering
     /// `NOERROR` to one question.
     #[test]
-    fn the_cli_host_answers_a_dns_lookup() {
+    fn the_cli_catalogue_answers_a_dns_lookup() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
@@ -90,16 +91,19 @@ mod host {
         });
 
         let resolver = Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap();
-        let mut host = DiscoveryCliHost::new(resolver, Default::default(), false);
+        let runners = DiscoveryCliRunners::new(Tls::default());
+        let mut app = runners.runner();
+        let mut session = runners.session(resolver);
 
-        assert!(host.dns_probe("example.org").unwrap().is_answer());
+        let rcode = app.discovery_dns_probe(&mut session, "example.org");
+        assert!(rcode.unwrap().is_answer());
     }
 
     /// The resolver check against a resolver accepting and saying
     /// nothing gives up at the DNS read deadline (10 s), not the HTTP
     /// one (60 s).
     #[test]
-    fn the_cli_host_gives_up_on_a_silent_resolver_at_the_dns_deadline() {
+    fn the_cli_catalogue_gives_up_on_a_silent_resolver_at_the_dns_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
@@ -109,11 +113,8 @@ mod host {
         });
 
         let resolver: Url = format!("tcp://127.0.0.1:{port}").parse().unwrap();
-        let dns = resolver.clone();
-        let compose: DiscoveryCliCompose =
-            DiscoveryCompose::from_fn(resolver, move |secure_only| {
-                DiscoveryCliHost::new(dns.clone(), Default::default(), secure_only)
-            });
+        let runners = DiscoveryCliRunners::new(Tls::default());
+        let compose = DiscoveryCompose::new(resolver, runners);
 
         let started = Instant::now();
         let err = compose.check_resolver("anna@example.org").unwrap_err();

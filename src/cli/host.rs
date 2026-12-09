@@ -8,12 +8,12 @@
 //! The HTTP connections take the environment's proxy (profile 0); the DNS
 //! ones go direct ([`DISCOVERY_CLI_DNS_PROFILE`]). A DNS-over-TCP read waits
 //! [`DISCOVERY_DNS_READ_TIMEOUT`] at most, the reads and writes of an HTTP
-//! exchange [`DISCOVERY_CLI_READ_TIMEOUT`]. The net module holds one
-//! connect deadline for every profile: the CLI gives it the DNS one, so
-//! that a network dropping TCP port 53 fails the resolver check, which
-//! runs before every mechanism, within 10 s; an HTTP connect and its TLS
-//! handshake wait as long. The redirects are decided as the coroutines
-//! propose.
+//! exchange [`DISCOVERY_CLI_READ_TIMEOUT`]. A DNS connect waits
+//! [`DISCOVERY_DNS_READ_TIMEOUT`] too, so that a network dropping TCP port
+//! 53 fails the resolver check, which runs before every mechanism, within
+//! 10 s; an HTTP connect and its TLS handshake wait
+//! [`DISCOVERY_CLI_READ_TIMEOUT`]. The redirects are decided as the
+//! coroutines propose.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -55,11 +55,14 @@ impl DiscoveryCliRunners {
         let http = NetProfileView {
             tls,
             proxy: NetProxy::System,
+            ..NetProfileView::default()
         };
 
         let dns = NetProfileView {
             tls: Tls::default(),
             proxy: NetProxy::None,
+            connect_timeout: Some(DISCOVERY_DNS_READ_TIMEOUT),
+            ..NetProfileView::default()
         };
 
         let view = NetView {
@@ -67,7 +70,7 @@ impl DiscoveryCliRunners {
                 (NetProfile::default(), http),
                 (DISCOVERY_CLI_DNS_PROFILE, dns),
             ]),
-            connect_timeout: Some(DISCOVERY_DNS_READ_TIMEOUT),
+            connect_timeout: Some(DISCOVERY_CLI_READ_TIMEOUT),
             read_timeout: Some(DISCOVERY_CLI_READ_TIMEOUT),
             write_timeout: Some(DISCOVERY_CLI_READ_TIMEOUT),
             tls_accept: None,

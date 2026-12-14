@@ -15,16 +15,16 @@ pub mod net;
 use core::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffers},
-    net::{
-        Handle, NetError, NetOutput, NetRead, NetYield,
-        connect::{NetConnect, NetConnectTo},
-    },
+    buffer::{Handle, HostBuffers, ReadBuffers},
     pump::{Pump, PumpState},
 };
 use io_http::{
     coroutine::{HttpRedirectDecideParams, HttpRedirectDecision, HttpSendError},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+};
+use io_net::{
+    NetAnswer, NetError, NetOutput, NetRead, NetYield,
+    connect::{NetConnect, NetConnectTo},
 };
 use io_pim_discovery::coroutine::{Discovery, DiscoveryOutput, DiscoveryYield};
 
@@ -148,8 +148,7 @@ pub fn script<F: Future>(coroutine: F, replies: Vec<Reply>) -> Run<F::Output> {
             DiscoveryYield::Net(NetYield::Write(_)) => {
                 answer.reply(DiscoveryOutput::Net(NetOutput::Write(Ok(()))));
             }
-            DiscoveryYield::Net(NetYield::Close(handle)) => {
-                answer.buffers().remove(*handle);
+            DiscoveryYield::Net(NetYield::Close(_)) => {
                 answer.reply(DiscoveryOutput::Net(NetOutput::Close(Ok(()))));
             }
             DiscoveryYield::Net(NetYield::Read(params)) => {

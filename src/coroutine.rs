@@ -3,18 +3,18 @@
 //! What the discovery coroutines ask their host, and the vocabulary
 //! holding it all.
 //!
-//! A DNS lookup asks io-free's network requests to speak DNS over TCP
+//! A DNS lookup asks io-net's network requests to speak DNS over TCP
 //! to a `tcp://host:port` resolver, or io-http's [`HttpSend`] to speak
 //! DNS over HTTPS (RFC 8484) to an `https://` one: the resolver URL
 //! picks the transport at run time, so a lookup is bounded by both
 //! ([`DiscoveryDnsIo`]). An HTTP probe asks [`HttpSend`], and
 //! [`HttpRedirectDecide`] where a redirect belongs to the discovery
 //! ([`DiscoveryHttpIo`]). [`Discovery`] holds every request of the
-//! crate: io-free's network group, [`HttpSend`] and
+//! crate: io-net's network group, [`HttpSend`] and
 //! [`HttpRedirectDecide`].
 //!
 //! A coroutine asks its connections and its exchanges with the default
-//! [`NetProfile`](io_free::net::connect::NetProfile), and reads with no
+//! [`NetProfile`](io_net::connect::NetProfile), and reads with no
 //! deadline of its own: what runs it stamps the profiles and bounds the
 //! reads, as the commands of the `client` module do from their session.
 //!
@@ -34,12 +34,9 @@
 ))]
 pub(crate) mod redirect;
 
-use io_free::{
-    net::{NetClose, NetRead, NetWrite, connect::NetConnect},
-    vocab,
-    vocab::Yields,
-};
+use io_free::{vocab, vocab::Yields};
 use io_http::coroutine::{HttpRedirectDecide, HttpSend};
+use io_net::{NetClose, NetRead, NetWrite, connect::NetConnect};
 
 /// How many redirects a discovery probe follows at most, whatever its
 /// host decides.
@@ -47,7 +44,7 @@ pub const DISCOVERY_MAX_REDIRECTS: usize = 5;
 
 vocab! {
     Discovery, DiscoveryYield, DiscoveryOutput {
-        Net(group io_free::net_group),
+        Net(group io_net::net_group),
         Send(HttpSend),
         RedirectDecide(HttpRedirectDecide),
     }

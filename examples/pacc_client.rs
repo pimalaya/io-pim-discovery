@@ -1,7 +1,7 @@
 //! # PACC client
 //!
 //! Runs the PACC discovery of a domain on an application catalogue:
-//! io-free-hosts' blocking net and env modules, the HTTPS and DNS
+//! io-net-std's and io-env-std's blocking modules, the HTTPS and DNS
 //! connections opened as the lookups need them; the caller only names the
 //! resolver.
 //!
@@ -12,13 +12,13 @@
 
 use std::{env, sync::Arc};
 
-use io_free_hosts::net::view::NetView;
+use io_net_std::view::NetView;
 use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
 use url::Url;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The application's configuration: the net view alone, shared with the

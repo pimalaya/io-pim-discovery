@@ -91,7 +91,7 @@ mod client {
         let mut source = err.source();
         let mut net = false;
         while let Some(cause) = source {
-            net |= cause.downcast_ref::<io_free::net::NetError>().is_some();
+            net |= cause.downcast_ref::<io_net::NetError>().is_some();
             source = cause.source();
         }
 

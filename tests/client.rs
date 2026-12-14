@@ -24,11 +24,11 @@ use std::{
     time::Duration,
 };
 
-use io_free::net::{
+use io_http::coroutine::{HttpRedirectDecision, HttpSendError};
+use io_net::{
     NetError,
     connect::{NetEndpoint, NetProfile},
 };
-use io_http::coroutine::{HttpRedirectDecision, HttpSendError};
 use io_pim_discovery::{
     autoconfig::isp::DiscoveryIspError,
     client::{

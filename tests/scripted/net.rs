@@ -15,14 +15,13 @@ use std::{
 
 use io_free::{
     app::{self, Serve, ServeAsync},
-    buffer::HostBuffers,
-    net::{
-        Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo, NetEndpoint},
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
-    slot,
     vocab::Yields,
+};
+use io_net::{
+    Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo, NetEndpoint},
 };
 
 use crate::scripted::{dns_frame, dns_stamp};
@@ -223,7 +222,6 @@ impl<V: NetIo> Serve<Net, V> for NetFake<'_> {
             }
             NetYield::Close(handle) => {
                 self.streams.retain(|s| s.handle != handle);
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             _ => panic!("only stream requests expected"),
@@ -261,4 +259,4 @@ fn dns_query_len(written: &[u8]) -> Option<usize> {
 pub type Module<'a> = NetFake<'a>;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;

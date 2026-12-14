@@ -5,7 +5,7 @@ PIM discovery CLI and client library for Rust
 This project is composed of 3 feature-gated layers:
 
 - Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole discovery logic, run by any host, blocking or async (`client` feature, plus one feature per mechanism, each implying `client`)
-- Mid-level **commands**: `DiscoveryRun` and `DiscoveryRunAsync`, io-free's runners extended with one command per coroutine, called on the application's `app!` catalogue, whose net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one) owns the sockets, the TLS and the proxy; under `std`, the parallel compose orchestrator running them
+- Mid-level **commands**: `DiscoveryRun` and `DiscoveryRunAsync`, io-free's runners extended with one command per coroutine, called on the application's `app!` catalogue, whose net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one) owns the sockets, the TLS and the proxy; under `std`, the parallel compose orchestrator running them
 - High-level **CLI**, an application running the orchestrator on a catalogue of its own (`cli` feature)
 
 ## Table of contents
@@ -30,7 +30,7 @@ This project is composed of 3 feature-gated layers:
 - **JMAP discovery**: the session URL through DNS SRV and the well-known URI.
 - **Authentication discovery**: a URL's auth schemes and its OAuth 2.0 server metadata.
 - **Unified compose**: every mechanism from one email address, in one ranked list.
-- **CLI**: `pim-discovery`, with TLS via Rustls (ring), or another provider enabled on io-free-hosts.
+- **CLI**: `pim-discovery`, with TLS via Rustls (ring), or another provider enabled on io-net-std.
 
 > [!TIP]
 > io-pim-discovery is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate each mechanism. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-pim-discovery/latest/features).
@@ -95,8 +95,8 @@ As a library, an application declares its catalogue once with io-free's `app!`, 
 use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 let mut app = App::new(&config);

@@ -1,9 +1,10 @@
 //! # The CLI's catalogue
 //!
 //! The `pim-discovery` binary is an io-free application: its catalogue
-//! ([`App`]) holds io-free-hosts' blocking net and env modules, and
-//! [`DiscoveryCliRunners`] builds one `App` and one session per command of
-//! the compose orchestrator, from the network settings of the command line.
+//! ([`App`]) holds the blocking net and env modules of io-net-std and
+//! io-env-std, and [`DiscoveryCliRunners`] builds one `App` and one session
+//! per command of the compose orchestrator, from the network settings of
+//! the command line.
 //!
 //! The HTTP connections take the environment's proxy (profile 0); the DNS
 //! ones go direct ([`DISCOVERY_CLI_DNS_PROFILE`]). A DNS-over-TCP read waits
@@ -17,13 +18,11 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use io_free::net::connect::NetProfile;
-use io_free_hosts::{
-    net::{
-        proxy::NetProxy,
-        view::{NetProfileView, NetView},
-    },
+use io_net::connect::NetProfile;
+use io_net_std::{
+    proxy::NetProxy,
     tls::Tls,
+    view::{NetProfileView, NetView},
 };
 use url::Url;
 
@@ -33,8 +32,8 @@ use crate::{
 };
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The profile the CLI's DNS-over-TCP connections open with: direct,

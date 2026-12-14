@@ -20,7 +20,7 @@
 //! it awaits suspending it until its host answers. Each is bounded by
 //! the requests it asks, never by a concrete vocabulary:
 //!
-//! - a DNS lookup asks io-free's network requests (connect, read,
+//! - a DNS lookup asks io-net's network requests (connect, read,
 //!   write, close) to speak DNS over TCP to a `tcp://host:port`
 //!   resolver, with the RFC 1035 length framing, or io-http's
 //!   `HttpSend` to speak DNS over HTTPS (RFC 8484) to an `https://`
@@ -44,7 +44,7 @@
 //! module, there as soon as one mechanism is, extends io-free's runners
 //! with the `DiscoveryRun` and `DiscoveryRunAsync` traits, one command
 //! per coroutine: an application declares its catalogue with io-free's
-//! `app!` (io-free-hosts' net module, say) and calls the commands on its
+//! `app!` (io-net-std's net module, say) and calls the commands on its
 //! `App`, each lent a `DiscoverySession` (the resolver, the profiles,
 //! the DNS read deadline, the secure-only mode, the redirect policy and
 //! the HTTP connections). A command runs its coroutine inside a layer

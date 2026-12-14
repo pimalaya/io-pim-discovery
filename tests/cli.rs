@@ -61,7 +61,7 @@ mod host {
         time::{Duration, Instant},
     };
 
-    use io_free_hosts::tls::Tls;
+    use io_net_std::tls::Tls;
     use io_pim_discovery::{
         cli::host::DiscoveryCliRunners,
         client::{DISCOVERY_DNS_READ_TIMEOUT, DiscoveryRun},

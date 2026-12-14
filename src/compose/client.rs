@@ -47,8 +47,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use io_free::{net::NetIo, run::Run};
+use io_free::run::Run;
 use io_http::rfc3986::redact::HttpUrlLog;
+use io_net::NetIo;
 use log::{debug, trace};
 use url::{Host, Url};
 
@@ -1746,21 +1747,21 @@ mod tests {
         config::{DiscoveryConfigTrust, DiscoveryServiceConfig},
     };
 
-    /// An orchestrator over io-free-hosts' blocking modules, for the
+    /// An orchestrator over io-net-std's and io-env-std's modules, for the
     /// passes probing local HTTP servers.
     #[cfg(any(feature = "rfc6764", feature = "rfc8620"))]
     mod loopback {
         use std::{net::TcpListener, sync::Arc};
 
-        use io_free::net::connect::NetProfile;
-        use io_free_hosts::net::{proxy::NetProxy, view::NetView};
+        use io_net::connect::NetProfile;
+        use io_net_std::{proxy::NetProxy, view::NetView};
         use url::Url;
 
         use crate::compose::client::{DiscoveryCompose, DiscoveryComposeRunners};
 
         io_free::app! {
-            net: io_free_hosts::net::std;
-            env: io_free_hosts::env::std;
+            net: io_net_std;
+            env: io_env_std;
         }
 
         /// Runners connecting directly, whatever proxy the environment

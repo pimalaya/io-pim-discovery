@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::Result;
 use clap::Args;
-use io_free_hosts::tls::Tls;
+use io_net_std::tls::Tls;
 use pimalaya_cli::{columns::Columns, sanitize};
 
 use crate::{

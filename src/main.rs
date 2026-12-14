@@ -12,9 +12,9 @@
 //!
 //! The binary is an io-free application: each command of the compose
 //! orchestrator runs on an `App` of its own catalogue (the library's
-//! cli::host module), io-free-hosts' blocking net and env modules. The
-//! `cli` feature enables io-free-hosts' `rustls-ring` provider; another
-//! provider is enabled on io-free-hosts beside it.
+//! cli::host module), io-net-std's and io-env-std's blocking modules. The
+//! `cli` feature enables io-net-std's `rustls-ring` provider; another
+//! provider is enabled on io-net-std beside it.
 //!
 //! A command line clap refuses exits 2, a failure prints the failure
 //! object and exits 1.
@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use io_free_hosts::tls::{Rustls, RustlsCrypto, Tls, TlsProvider, TlsServer};
+use io_net_std::tls::{Rustls, RustlsCrypto, Tls, TlsProvider, TlsServer};
 use io_pim_discovery::cli::{
     domain::{CalendarCommand, ContactCommand, EmailCommand, FileCommand},
     misc::{AllCommand, AuthCommand},

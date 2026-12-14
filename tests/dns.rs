@@ -26,7 +26,7 @@ fn question(id: u16, name: &str, qtype: u16) -> Vec<u8> {
 }
 
 mod lookups {
-    use io_free::net::{
+    use io_net::{
         NetError,
         connect::{NetConnectTo, NetEndpoint, NetProfile},
     };
@@ -308,7 +308,7 @@ mod lookups {
 /// through the four SRV lookups of RFC 6186.
 #[cfg(feature = "rfc6186")]
 mod connection {
-    use io_free::net::NetError;
+    use io_net::NetError;
     use io_pim_discovery::{
         client::IO,
         rfc6186::{

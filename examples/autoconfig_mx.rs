@@ -1,7 +1,7 @@
 //! # Autoconfig MX lookup
 //!
 //! Runs the autoconfig DNS MX lookup on an application catalogue:
-//! io-free-hosts' blocking net and env modules, the DNS-over-TCP
+//! io-net-std's and io-env-std's blocking modules, the DNS-over-TCP
 //! connection opened direct, whatever proxy the environment names.
 //!
 //! ```sh
@@ -11,13 +11,13 @@
 
 use std::{env, sync::Arc};
 
-use io_free_hosts::net::{proxy::NetProxy, view::NetView};
+use io_net_std::{proxy::NetProxy, view::NetView};
 use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
 use url::Url;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The application's configuration: the net view alone, shared with the

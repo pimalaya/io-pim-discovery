@@ -230,17 +230,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dbus"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ab69f03cc8c4340c9c8e315114e1658e6775a9b16a04357973aa21cec22b32e"
-dependencies = [
- "libc",
- "libdbus-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -544,16 +533,60 @@ dependencies = [
 ]
 
 [[package]]
-name = "io-free"
+name = "io-env"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-env?branch=master#c4ce1cf6ad784e44c9768be105efbe3c96eb676d"
+dependencies = [
+ "io-free",
+]
 
 [[package]]
-name = "io-free-hosts"
+name = "io-env-std"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-env-std?branch=master#ef2f68c115827e1164629b2f0c18daeabf5f26fc"
 dependencies = [
- "dbus",
+ "io-env",
+ "io-free",
+ "log",
+]
+
+[[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#7a2e402a7fb061aa4d5c6fe41de114f6428fc1e4"
+
+[[package]]
+name = "io-http"
+version = "0.9.0"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#37ff4807c0b8ad3ca8257e44aced0c2a18f816df"
+dependencies = [
+ "base64-codec",
+ "httparse",
+ "io-free",
+ "io-net",
+ "log",
+ "memchr",
+ "secrecy",
+ "url",
+]
+
+[[package]]
+name = "io-net"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-net?branch=master#478f0348fdca4d44699015c83bf4549cf0183a31"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
+name = "io-net-std"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-net-std?branch=master#66b08778cde56dfc64bfe28a7fa702ed28b1959d"
+dependencies = [
+ "io-env",
  "io-free",
  "io-http",
+ "io-net",
  "io-socks",
  "log",
  "native-tls",
@@ -561,19 +594,6 @@ dependencies = [
  "rustls-platform-verifier",
  "secrecy",
  "uds_windows",
-]
-
-[[package]]
-name = "io-http"
-version = "0.9.0"
-dependencies = [
- "base64-codec",
- "httparse",
- "io-free",
- "log",
- "memchr",
- "secrecy",
- "url",
 ]
 
 [[package]]
@@ -585,9 +605,11 @@ dependencies = [
  "clap",
  "domain",
  "env_logger",
+ "io-env-std",
  "io-free",
- "io-free-hosts",
  "io-http",
+ "io-net",
+ "io-net-std",
  "ipconfig",
  "log",
  "pimalaya-cli",
@@ -605,8 +627,10 @@ dependencies = [
 [[package]]
 name = "io-socks"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-socks?branch=master#144c615b09031f7a8d2d06c2bcc9791801a8559f"
 dependencies = [
  "io-free",
+ "io-net",
  "log",
  "secrecy",
 ]
@@ -725,16 +749,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libdbus-sys"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
-dependencies = [
- "cc",
- "pkg-config",
-]
 
 [[package]]
 name = "libredox"
@@ -1843,7 +1857,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "io-oauth"
-version = "0.8.0"

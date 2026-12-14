@@ -22,7 +22,8 @@ use domain::new::{
     },
     rdata::{Mx, RecordData},
 };
-use io_free::{io::Io, net::NetError};
+use io_free::io::Io;
+use io_net::NetError;
 use url::Url;
 
 use crate::{

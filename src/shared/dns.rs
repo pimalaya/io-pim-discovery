@@ -54,16 +54,14 @@ use domain::{
     },
     utils::dst::UnsizedCopy,
 };
-use io_free::{
-    io::Io,
-    net::{
-        Handle, NetError,
-        connect::{NetEndpoint, NetProfile},
-    },
-};
+use io_free::{buffer::Handle, io::Io};
 use io_http::{
     coroutine::{HttpSendError, HttpSendParams, http_send},
     rfc9110::request::HttpRequest,
+};
+use io_net::{
+    NetAsk, NetError,
+    connect::{NetEndpoint, NetProfile},
 };
 use log::{debug, trace};
 use url::{Host, Url};

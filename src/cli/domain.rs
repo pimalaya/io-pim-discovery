@@ -8,7 +8,7 @@ use std::{string::String, vec::Vec};
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use io_free_hosts::tls::Tls;
+use io_net_std::tls::Tls;
 use pimalaya_cli::printer::Printer;
 
 use crate::{

@@ -9,6 +9,7 @@
 
 use std::{
     io,
+    mem::take,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -199,7 +200,7 @@ impl<V: NetIo> Serve<Net, V> for NetFake<'_> {
                 self.view.see(|seen| seen.reads.push(params.timeout));
 
                 let handle = params.handle;
-                let pending = std::mem::take(&mut self.stream(handle).pending);
+                let pending = take(&mut self.stream(handle).pending);
 
                 if pending.is_empty() {
                     return answer.fail::<NetRead>(NetError::TimedOut);

@@ -140,18 +140,6 @@ mod lookups {
     }
 
     #[test]
-    fn an_internationalized_name_is_asked_in_its_a_label_form() {
-        let resolver = tcp();
-        let probe = discovery_dns_probe(IO, &resolver, "b\u{fc}cher.example");
-        let run = script(probe, vec![dns(&dns_header(0))]);
-        assert_eq!(
-            run.writes()[0][2 + 13..2 + 13 + 13],
-            *b"xn--bcher-kva",
-            "qname"
-        );
-    }
-
-    #[test]
     fn a_failure_response_code_is_an_error_not_an_empty_answer() {
         let answer = |rcode: u8| lookup(&tcp(), vec![dns(&dns_header(rcode))]).output;
 
@@ -167,20 +155,6 @@ mod lookups {
             ),
             "{err:?}"
         );
-    }
-
-    #[test]
-    fn a_first_connection_failing_is_not_asked_again() {
-        let refused = NetError::TimedOut;
-        let run = lookup(&tcp(), vec![Reply::ConnectFail(refused)]);
-
-        assert!(matches!(
-            run.output,
-            Err(DiscoveryDnsTxtError::Exchange(
-                DiscoveryDnsExchangeError::Net(_)
-            ))
-        ));
-        assert_eq!(run.connects().len(), 1);
     }
 
     #[test]
@@ -200,70 +174,6 @@ mod lookups {
             );
             assert!(run.asked.is_empty());
         }
-    }
-
-    #[test]
-    fn an_ipv6_resolver_connects_without_brackets() {
-        let resolver: Url = "tcp://[2606:4700:4700::1111]:53".parse().unwrap();
-        let run = lookup(&resolver, vec![dns(&dns_header(0))]);
-
-        let NetEndpoint::Tcp { host, .. } = &run.connects()[0].endpoint else {
-            panic!("expected a TCP endpoint");
-        };
-        assert_eq!(host, &String::from("2606:4700:4700::1111"));
-    }
-
-    /// The first lookup of a coroutine asks with id 1: `answered` gets
-    /// the response `message` as it is.
-    fn answered(message: &[u8]) -> Result<Vec<TxtRecord>, DiscoveryDnsTxtError> {
-        let resolver = tcp();
-        let lookup = discovery_dns_txt_lookup(IO, &resolver, "example.org");
-        script(lookup, vec![dns_raw(message)]).output
-    }
-
-    #[test]
-    fn a_response_not_echoing_the_question_answers_nothing() {
-        let unmatched = |output: Result<Vec<TxtRecord>, DiscoveryDnsTxtError>| {
-            matches!(
-                output,
-                Err(DiscoveryDnsTxtError::Exchange(
-                    DiscoveryDnsExchangeError::Unmatched
-                ))
-            )
-        };
-
-        let question = query("example.org", 1);
-        assert!(answered(&dns_stamp(&question, &dns_header(0))).is_ok());
-
-        let mut no_qr = dns_stamp(&question, &dns_header(0));
-        no_qr[2] &= 0x7F;
-        assert!(unmatched(answered(&no_qr)), "QR bit unset");
-
-        let other = dns_stamp(&query("example.net", 1), &dns_header(0));
-        assert!(unmatched(answered(&other)), "another question");
-
-        let mut other_type = dns_stamp(&question, &dns_header(0));
-        let qtype = other_type.len() - 3;
-        other_type[qtype] = 1;
-        assert!(unmatched(answered(&other_type)), "another type");
-
-        assert!(unmatched(answered(&dns_header(0))), "no question");
-        assert!(unmatched(answered(&[0, 1, 0x81])), "no header");
-
-        let mut shouting = dns_stamp(&question, &dns_header(0));
-        shouting[13..20].copy_from_slice(b"EXAMPLE");
-        assert!(answered(&shouting).is_ok(), "names compare without case");
-
-        let failed = answered(&dns_header(2));
-        assert!(
-            matches!(
-                failed,
-                Err(DiscoveryDnsTxtError::Exchange(
-                    DiscoveryDnsExchangeError::Rcode(_)
-                ))
-            ),
-            "a failure may leave its question out: {failed:?}"
-        );
     }
 
     #[test]
@@ -308,7 +218,6 @@ mod lookups {
 /// through the four SRV lookups of RFC 6186.
 #[cfg(feature = "rfc6186")]
 mod connection {
-    use io_net::NetError;
     use io_pim_discovery::{
         client::IO,
         rfc6186::{
@@ -382,21 +291,6 @@ mod connection {
     }
 
     #[test]
-    fn a_kept_connection_timing_out_is_not_asked_again() {
-        let timed_out = Reply::ReadFail(NetError::TimedOut);
-        let run = lookups(vec![dns(&dns_header(0)), timed_out]);
-
-        assert!(matches!(
-            run.output,
-            Err(DiscoveryMailSrvLookupError::Imaps(
-                DiscoveryDnsSrvError::Exchange(DiscoveryDnsExchangeError::Net(NetError::TimedOut))
-            ))
-        ));
-        assert_eq!(run.connects().len(), 1);
-        assert_eq!(run.closes(), 1, "the late answer never answers again");
-    }
-
-    #[test]
     fn bytes_past_a_dns_answer_never_answer_the_next_question() {
         let first = dns_stamp(&question(1, NAMES[0], 33), &dns_header(0));
         let mut stale = dns_frame(&first);
@@ -457,23 +351,5 @@ mod connection {
         for request in run.requests() {
             assert_eq!(request.body[..2], [0, 0]);
         }
-    }
-}
-
-#[cfg(feature = "autoconfig")]
-mod mx {
-    use io_pim_discovery::autoconfig::mx::mx_base_domain;
-
-    #[test]
-    fn mx_base_domain_stops_at_the_registrable_domain() {
-        assert_eq!(
-            mx_base_domain("migadu-48722629.mx.flatmail.com."),
-            Some("flatmail.com".to_string())
-        );
-        assert_eq!(
-            mx_base_domain("MX1.Example.CO.UK"),
-            Some("example.co.uk".to_string())
-        );
-        assert_eq!(mx_base_domain("co.uk."), None);
     }
 }

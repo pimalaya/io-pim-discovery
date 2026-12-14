@@ -167,3 +167,21 @@ pub async fn discovery_http_get<V: DiscoveryHttpIo>(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use url::Url;
+
+    use crate::shared::http::DiscoveryHttpGetError;
+
+    #[test]
+    fn a_redirect_error_prints_its_url_redacted() {
+        let url = Url::parse("https://example.net/x?emailaddress=anna%40example.org").unwrap();
+        let err = DiscoveryHttpGetError::Redirect { url, code: 302 };
+
+        assert!(!err.to_string().contains("anna"), "{err}");
+        assert!(!format!("{err:?}").contains("anna"), "{err:?}");
+    }
+}

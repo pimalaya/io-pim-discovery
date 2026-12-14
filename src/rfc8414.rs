@@ -22,6 +22,7 @@ use io_http::{
 };
 use log::{debug, trace};
 use serde::{Deserialize, Serialize};
+use serde_json::{Error as JsonError, from_slice};
 use url::Url;
 
 use crate::coroutine::{
@@ -37,7 +38,7 @@ pub enum DiscoveryOauthServerResolveError {
     /// Sending the HTTP metadata request failed.
     SendHttpFetch(HttpSendError),
     /// The metadata JSON response could not be parsed.
-    ParseHttpResponse(serde_json::Error),
+    ParseHttpResponse(JsonError),
     /// The metadata endpoint answered with a redirect not followed.
     Redirect {
         /// Location the server redirected to.
@@ -103,8 +104,8 @@ impl From<HttpSendError> for DiscoveryOauthServerResolveError {
     }
 }
 
-impl From<serde_json::Error> for DiscoveryOauthServerResolveError {
-    fn from(err: serde_json::Error) -> Self {
+impl From<JsonError> for DiscoveryOauthServerResolveError {
+    fn from(err: JsonError) -> Self {
         Self::ParseHttpResponse(err)
     }
 }
@@ -278,10 +279,10 @@ impl fmt::Debug for DiscoveryOauthServerMetadata {
 
 /// Deserializes server metadata from JSON bytes.
 impl TryFrom<&[u8]> for DiscoveryOauthServerMetadata {
-    type Error = serde_json::Error;
+    type Error = JsonError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        serde_json::from_slice(bytes)
+        from_slice(bytes)
     }
 }
 
@@ -391,4 +392,65 @@ pub async fn discovery_oauth_server_resolve<V: DiscoveryHttpIo>(
     }
 
     Ok(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use serde_json::from_slice;
+    use url::Url;
+
+    use crate::rfc8414::DiscoveryOauthServerMetadata;
+
+    /// RFC 8414 §3.1: path components insert after the well-known
+    /// segment; the OpenID compatibility form appends instead.
+    #[test]
+    fn well_known_urls_follow_the_transformation_rules() {
+        let bare: Url = "https://example.com".parse().unwrap();
+        assert_eq!(
+            DiscoveryOauthServerMetadata::well_known_url(&bare).as_str(),
+            "https://example.com/.well-known/oauth-authorization-server",
+        );
+        assert_eq!(
+            DiscoveryOauthServerMetadata::openid_well_known_url(&bare).as_str(),
+            "https://example.com/.well-known/openid-configuration",
+        );
+
+        let issuer: Url = "https://example.com/issuer1".parse().unwrap();
+        assert_eq!(
+            DiscoveryOauthServerMetadata::well_known_url(&issuer).as_str(),
+            "https://example.com/.well-known/oauth-authorization-server/issuer1",
+        );
+        assert_eq!(
+            DiscoveryOauthServerMetadata::openid_well_known_url(&issuer).as_str(),
+            "https://example.com/issuer1/.well-known/openid-configuration",
+        );
+    }
+
+    #[test]
+    fn metadata_parses_a_minimal_document() {
+        let json = br#"{
+            "issuer": "https://api.example.com",
+            "registration_endpoint": "https://api.example.com/oauth/register",
+            "token_endpoint_auth_methods_supported": ["none"],
+            "code_challenge_methods_supported": ["S256"]
+        }"#;
+
+        let metadata = DiscoveryOauthServerMetadata::try_from(json.as_slice()).unwrap();
+        assert_eq!(metadata.issuer.as_str(), "https://api.example.com/");
+        assert!(metadata.registration_endpoint.is_some());
+        assert_eq!(metadata.token_endpoint_auth_methods_supported, ["none"]);
+        assert!(metadata.scopes_supported.is_empty());
+    }
+
+    #[test]
+    fn the_debug_of_the_metadata_redacts_its_urls() {
+        let body = br#"{"issuer":"https://id.example.com","token_endpoint":"https://id.example.com/token?k=s3cr3t","jwks_uri":"https://id.example.com/jwks?k=s3cr3t"}"#;
+        let metadata: DiscoveryOauthServerMetadata = from_slice(body).unwrap();
+
+        let shown = format!("{metadata:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("id.example.com/token"), "{shown}");
+    }
 }

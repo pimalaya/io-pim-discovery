@@ -24,6 +24,7 @@ use domain::new::{
 };
 use io_free::io::Io;
 use io_net::NetError;
+use psl::domain_str;
 use url::Url;
 
 use crate::{
@@ -149,5 +150,25 @@ pub async fn discovery_dns_mx_lookup<V: DiscoveryDnsIo>(
 /// could be anyone's.
 pub fn mx_base_domain(target: &str) -> Option<String> {
     let target = target.trim_end_matches('.').to_ascii_lowercase();
-    psl::domain_str(&target).map(ToString::to_string)
+    domain_str(&target).map(ToString::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::autoconfig::mx::mx_base_domain;
+
+    #[test]
+    fn mx_base_domain_stops_at_the_registrable_domain() {
+        assert_eq!(
+            mx_base_domain("migadu-48722629.mx.flatmail.com."),
+            Some("flatmail.com".to_string())
+        );
+        assert_eq!(
+            mx_base_domain("MX1.Example.CO.UK"),
+            Some("example.co.uk".to_string())
+        );
+        assert_eq!(mx_base_domain("co.uk."), None);
+    }
 }

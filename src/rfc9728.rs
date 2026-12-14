@@ -19,6 +19,7 @@ use io_http::{
     coroutine::HttpSendError, rfc3986::redact::HttpUrlLog, rfc9110::challenge::HttpChallenge,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Error as JsonError, from_slice};
 use url::Url;
 
 use crate::{
@@ -34,7 +35,7 @@ pub enum DiscoveryOauthResourceResolveError {
     /// Sending the HTTP metadata request failed.
     SendHttpFetch(HttpSendError),
     /// The metadata JSON response could not be parsed.
-    ParseHttpResponse(serde_json::Error),
+    ParseHttpResponse(JsonError),
     /// The metadata endpoint answered with a redirect not followed.
     Redirect {
         /// Location the server redirected to.
@@ -103,8 +104,8 @@ impl From<HttpSendError> for DiscoveryOauthResourceResolveError {
     }
 }
 
-impl From<serde_json::Error> for DiscoveryOauthResourceResolveError {
-    fn from(err: serde_json::Error) -> Self {
+impl From<JsonError> for DiscoveryOauthResourceResolveError {
+    fn from(err: JsonError) -> Self {
         Self::ParseHttpResponse(err)
     }
 }
@@ -223,10 +224,10 @@ impl fmt::Debug for DiscoveryOauthResourceMetadata {
 
 /// Deserializes resource metadata from JSON bytes.
 impl TryFrom<&[u8]> for DiscoveryOauthResourceMetadata {
-    type Error = serde_json::Error;
+    type Error = JsonError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        serde_json::from_slice(bytes)
+        from_slice(bytes)
     }
 }
 
@@ -285,4 +286,51 @@ pub async fn discovery_oauth_resource_resolve<V: DiscoveryHttpIo>(
     }
 
     Ok(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use url::Url;
+
+    use crate::rfc9728::{DiscoveryOauthResourceMetadata, challenge_resource_metadata};
+
+    #[test]
+    fn well_known_url_inserts_the_resource_path() {
+        let resource: Url = "https://api.example.com/jmap/session".parse().unwrap();
+        assert_eq!(
+            DiscoveryOauthResourceMetadata::well_known_url(&resource).as_str(),
+            "https://api.example.com/.well-known/oauth-protected-resource/jmap/session",
+        );
+    }
+
+    /// The fastmail shape (one Bearer challenge, quoted parameter), then
+    /// extra challenges and parameters riding along.
+    #[test]
+    fn challenge_yields_the_metadata_url() {
+        let challenge = r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/jmap/session""#;
+        let url = challenge_resource_metadata(challenge).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://api.example.com/.well-known/oauth-protected-resource/jmap/session",
+        );
+
+        let challenge = r#"Basic realm="dav", Bearer resource_metadata="https://example.com/meta", error="invalid_token""#;
+        let url = challenge_resource_metadata(challenge).unwrap();
+        assert_eq!(url.as_str(), "https://example.com/meta");
+
+        assert!(challenge_resource_metadata("Bearer realm=\"x\"").is_none());
+        assert!(challenge_resource_metadata("Bearer resource_metadata=").is_none());
+    }
+
+    #[test]
+    fn the_debug_of_the_metadata_redacts_its_urls() {
+        let body = br#"{"resource":"https://dav.example.com/?k=s3cr3t","authorization_servers":["https://id.example.com/?k=s3cr3t"],"resource_tos_uri":"https://dav.example.com/tos?k=s3cr3t"}"#;
+        let metadata = DiscoveryOauthResourceMetadata::try_from(&body[..]).unwrap();
+
+        let shown = format!("{metadata:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("id.example.com"), "{shown}");
+    }
 }

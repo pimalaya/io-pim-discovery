@@ -32,7 +32,7 @@ use alloc::{format, string::String};
 use io_free::io::Io;
 use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
-use url::{Host, Url};
+use url::{Host, ParseError, Url};
 
 use crate::{
     coroutine::DiscoveryIo,
@@ -63,9 +63,9 @@ pub enum DiscoveryDavResolveError {
     Context(DiscoveryDavContextError),
     /// The scheme + host + port assembled from SRV records did not
     /// form a valid URL, or the host is not a host name.
-    InvalidOrigin(String, url::ParseError),
+    InvalidOrigin(String, ParseError),
     /// Joining the TXT `path` value onto the origin URL failed.
-    InvalidPath(String, url::ParseError),
+    InvalidPath(String, ParseError),
     /// No candidate context root led to a DAV server.
     NotFound(Url),
 }
@@ -313,11 +313,13 @@ fn dav_origin(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use url::Url;
 
     use crate::{
         rfc6186::service::DiscoverySrvService,
-        rfc6764::resolve::{dav_origin, dav_record},
+        rfc6764::resolve::{DiscoveryDavResolveOutput, dav_origin, dav_record},
     };
 
     fn origin(secure_only: bool) -> Url {
@@ -345,5 +347,17 @@ mod tests {
     #[test]
     fn a_domain_that_is_not_a_host_name_builds_no_origin() {
         assert!(dav_origin("example.org:8443/x?", None).is_err());
+    }
+
+    #[test]
+    fn the_debug_of_a_resolve_output_redacts_its_root() {
+        let output = DiscoveryDavResolveOutput {
+            root: Url::parse("https://dav.example.com/dav/?k=s3cr3t").unwrap(),
+            srv: false,
+        };
+
+        let shown = format!("{output:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("dav.example.com/dav/"), "{shown}");
     }
 }

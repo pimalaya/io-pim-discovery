@@ -12,10 +12,11 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
+//! use io_free::app;
 //! use io_net_std::view::NetView;
 //! use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }
@@ -64,6 +65,7 @@ use io_free::{
     forward::Forward,
     io::Io,
     pump::{Pump, PumpState},
+    run_traits,
 };
 use io_http::{
     coroutine::{HttpRedirectDecideParams, HttpRedirectDecision, HttpSendError},
@@ -222,7 +224,7 @@ impl fmt::Debug for DiscoverySession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The discovery commands, run blocking on a catalogue.
     ///
     /// Each command runs one coroutine over the session lent to it. Its
@@ -664,5 +666,326 @@ mod layer {
             Send(HttpSend),
             RedirectDecide(HttpRedirectDecide),
         }
+    }
+}
+
+#[cfg(all(test, feature = "autoconfig", feature = "rfc8620"))]
+mod tests {
+    use core::{future::Future, pin::pin, time::Duration};
+
+    use alloc::{format, string::String, vec, vec::Vec};
+
+    use io_free::{
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_http::coroutine::{HttpRedirectDecision, HttpSendError};
+    use io_net::{
+        Net, NetAnswer, NetError, NetOutput, NetRead, NetYield,
+        connect::{NetConnectTo, NetEndpoint, NetProfile},
+    };
+    use url::Url;
+
+    use crate::{
+        autoconfig::isp::{DiscoveryIspError, discovery_isp_get, discovery_isp_main_url},
+        client::{
+            DISCOVERY_DNS_READ_TIMEOUT, DiscoverySession, LAYER, discovery_layer,
+            error::DiscoveryClientError,
+        },
+        rfc6186::discover::discovery_mail_srv_lookup,
+        rfc9110::{DiscoveryAuthProbeError, discovery_auth_probe},
+        shared::{
+            dns::{DiscoveryDnsProbeError, discovery_dns_probe},
+            http::DiscoveryHttpGetError,
+        },
+    };
+
+    const NET: Io<Net> = Io::new();
+
+    /// The handle every connection gets.
+    const HANDLE: Handle = Handle(0);
+
+    /// An autoconfig document naming `imap.example.org`.
+    const XML: &str = r#"<clientConfig version="1.1"><emailProvider id="example.org"><domain>example.org</domain><incomingServer type="imap"><hostname>imap.example.org</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></incomingServer></emailProvider></clientConfig>"#;
+
+    /// What a hand-driven run of a command's layer gave.
+    struct Driven<T> {
+        /// The output of the layer.
+        output: T,
+        /// How many network requests it asked.
+        asked: usize,
+        /// Every connection asked.
+        connects: Vec<NetConnectTo>,
+        /// The deadline every read asked.
+        reads: Vec<Option<Duration>>,
+    }
+
+    /// Resumes `coroutine` over io-net's vocabulary in the test's thread:
+    /// each connect opens [`HANDLE`], each write is kept, each read is
+    /// answered by `read` given the bytes last written, whole or as a
+    /// failure.
+    fn drive<F: Future>(
+        coroutine: F,
+        mut read: impl FnMut(&[u8]) -> Result<Vec<u8>, NetError>,
+    ) -> Driven<F::Output> {
+        let coroutine = pin!(coroutine);
+        let mut buffers = ReadBuffers::new(64 * 1024, 1024 * 1024);
+        let mut pump = Pump::<Net, _, _>::new(coroutine, &mut buffers);
+        let mut written = Vec::new();
+        let mut asked = 0;
+        let mut connects = Vec::new();
+        let mut reads = Vec::new();
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            asked += 1;
+
+            match request {
+                NetYield::Connect(to) => {
+                    connects.push(to);
+                    answer.reply(NetOutput::Connect(Ok(HANDLE)));
+                }
+                NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
+                NetYield::Write(params) => {
+                    written = params.bytes;
+                    answer.reply(NetOutput::Write(Ok(())));
+                }
+                NetYield::Close(_) => answer.reply(NetOutput::Close(Ok(()))),
+                NetYield::Read(params) => {
+                    reads.push(params.timeout);
+
+                    match read(&written) {
+                        Ok(bytes) => {
+                            let spare = answer.spare(params.handle).expect("read buffer full");
+                            spare[..bytes.len()].copy_from_slice(&bytes);
+                            answer.filled(params.handle, bytes.len());
+                        }
+                        Err(err) => answer.fail::<NetRead>(err),
+                    }
+                }
+                _ => panic!("unexpected network request"),
+            }
+        };
+
+        Driven {
+            output,
+            asked,
+            connects,
+            reads,
+        }
+    }
+
+    /// The framed `NOERROR` answer with no record to the framed query
+    /// `written`: its id, the QR and RA bits, its question echoed.
+    fn dns(written: &[u8]) -> Vec<u8> {
+        let query = &written[2..];
+        let mut message = query[..2].to_vec();
+        message.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+        message.extend_from_slice(&query[12..]);
+
+        let mut framed = (message.len() as u16).to_be_bytes().to_vec();
+        framed.extend(message);
+        framed
+    }
+
+    /// A session asking the resolver `1.1.1.1:53` over TCP.
+    fn tcp_session() -> DiscoverySession {
+        DiscoverySession::new(Url::parse("tcp://1.1.1.1:53").unwrap())
+    }
+
+    /// The resolver of a session prints redacted.
+    #[test]
+    fn the_debug_of_a_session_redacts_its_resolver() {
+        let resolver = Url::parse("https://dns.example/dns-query?token=s3cr3t").unwrap();
+        let session = DiscoverySession::new(resolver);
+
+        assert!(!format!("{session:?}").contains("s3cr3t"));
+    }
+
+    /// The four lookups of a command share one connection to the
+    /// resolver, opened with the session's DNS profile, each read asking
+    /// its DNS deadline.
+    #[test]
+    fn a_command_asks_its_lookups_with_the_dns_profile_and_deadline() {
+        let mut session = tcp_session();
+        session.dns_profile = NetProfile(1);
+        let resolver = session.resolver.clone();
+
+        let lookup = discovery_mail_srv_lookup(LAYER, &resolver, "example.org");
+        let run = drive(discovery_layer(NET, &mut session, lookup), |written| {
+            Ok(dns(written))
+        });
+
+        assert!(run.output.unwrap().imap.is_none());
+        assert_eq!(run.connects.len(), 1);
+        assert_eq!(run.connects[0].profile, NetProfile(1));
+        assert_eq!(
+            run.connects[0].endpoint,
+            NetEndpoint::Tcp {
+                host: "1.1.1.1".into(),
+                port: 53
+            }
+        );
+        assert_eq!(run.reads, [Some(DISCOVERY_DNS_READ_TIMEOUT); 4]);
+    }
+
+    /// A DNS lookup and an exchange of one session connect with their own
+    /// profiles, the exchange offering `http/1.1` through ALPN.
+    #[test]
+    fn the_lookups_and_the_exchanges_take_their_own_profiles() {
+        let mut session = tcp_session();
+        session.dns_profile = NetProfile(1);
+        session.profile = NetProfile(2);
+        let resolver = session.resolver.clone();
+        let url: Url = "https://example.org/".parse().unwrap();
+
+        let probe = discovery_dns_probe(LAYER, &resolver, "example.org");
+        let run = drive(discovery_layer(NET, &mut session, probe), |written| {
+            Ok(dns(written))
+        });
+        assert!(run.output.unwrap().is_answer());
+        assert_eq!(run.connects[0].profile, NetProfile(1));
+
+        let unauthorized =
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n";
+        let probe = discovery_auth_probe(LAYER, &url);
+        let run = drive(discovery_layer(NET, &mut session, probe), |_| {
+            Ok(unauthorized.to_vec())
+        });
+        assert_eq!(run.output.unwrap(), ["basic"]);
+        assert_eq!(run.connects.len(), 1);
+        assert_eq!(run.connects[0].profile, NetProfile(2));
+        assert_eq!(
+            run.connects[0].endpoint,
+            NetEndpoint::Tls {
+                host: "example.org".into(),
+                port: 443,
+                alpn: vec!["http/1.1".into()],
+            }
+        );
+    }
+
+    /// A secure-only session refuses a plain `http` exchange before any
+    /// request.
+    #[test]
+    fn a_secure_only_session_sends_no_plain_http_request() {
+        let mut session = tcp_session();
+        session.secure_only = true;
+        let url: Url = "http://example.org/".parse().unwrap();
+
+        let probe = discovery_auth_probe(LAYER, &url);
+        let run = drive(discovery_layer(NET, &mut session, probe), |_| {
+            panic!("no read expected")
+        });
+
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DiscoveryClientError::AuthProbe(DiscoveryAuthProbeError::Http(
+                    HttpSendError::UrlUnsupportedScheme(_)
+                ))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(run.asked, 0);
+    }
+
+    /// The session's DNS deadline bounds a read of a resolver gone
+    /// silent, the read timing out read as no answer.
+    #[test]
+    fn a_silent_resolver_fails_at_the_dns_deadline() {
+        let mut session = tcp_session();
+        session.dns_read_timeout = Some(Duration::from_millis(200));
+        let resolver = session.resolver.clone();
+
+        let probe = discovery_dns_probe(LAYER, &resolver, "example.org");
+        let run = drive(discovery_layer(NET, &mut session, probe), |_| {
+            Err(NetError::TimedOut)
+        });
+
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DiscoveryClientError::DnsProbe(DiscoveryDnsProbeError::NoAnswer(
+                    NetError::TimedOut
+                ))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(run.reads, [Some(Duration::from_millis(200))]);
+    }
+
+    /// An HTTP read asks no deadline of its own, whatever the DNS one:
+    /// the catalogue's net module bounds it.
+    #[test]
+    fn an_http_read_keeps_the_deadline_of_the_net_module() {
+        let mut session = tcp_session();
+        session.dns_read_timeout = Some(Duration::from_secs(30));
+        let url: Url = "https://example.org/".parse().unwrap();
+
+        let probe = discovery_auth_probe(LAYER, &url);
+        let run = drive(discovery_layer(NET, &mut session, probe), |_| {
+            Err(NetError::TimedOut)
+        });
+
+        let err = run.output.unwrap_err();
+        assert!(err.http_send_error().is_some(), "{err:?}");
+        assert_eq!(run.reads, [None]);
+    }
+
+    /// A redirect of an autoconfig document is stopped as the coroutine
+    /// proposes, and followed when the session's policy says so.
+    #[test]
+    fn the_session_decides_the_redirects() {
+        let url = discovery_isp_main_url("anna", "example.org", true).unwrap();
+        let read = |written: &[u8]| {
+            let request = String::from_utf8_lossy(written);
+
+            if request.contains("isp.example") {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", XML.len());
+                Ok([head.as_bytes(), XML.as_bytes()].concat())
+            } else {
+                Ok(b"HTTP/1.1 302 Found\r\nLocation: https://isp.example/config.xml\r\nContent-Length: 0\r\n\r\n".to_vec())
+            }
+        };
+
+        let mut session = tcp_session();
+        let get = discovery_isp_get(LAYER, &url);
+        let run = drive(discovery_layer(NET, &mut session, get), read);
+
+        let err = run.output.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DiscoveryClientError::Isp(DiscoveryIspError::Http(
+                    DiscoveryHttpGetError::Redirect { .. }
+                ))
+            ),
+            "{err:?}"
+        );
+
+        let mut session = tcp_session();
+        session.redirect = |_| HttpRedirectDecision::FollowWithoutAuth;
+        let get = discovery_isp_get(LAYER, &url);
+        let run = drive(discovery_layer(NET, &mut session, get), read);
+
+        let output = run.output.unwrap();
+        assert_eq!(output.url.as_str(), "https://isp.example/config.xml");
+        assert_eq!(run.connects.len(), 2);
+        assert_eq!(
+            run.connects[1].endpoint,
+            NetEndpoint::Tls {
+                host: "isp.example".into(),
+                port: 443,
+                alpn: vec!["http/1.1".into()],
+            }
+        );
     }
 }

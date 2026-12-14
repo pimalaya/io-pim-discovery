@@ -64,6 +64,8 @@ use io_net::{
     connect::{NetEndpoint, NetProfile},
 };
 use log::{debug, trace};
+#[cfg(feature = "cli")]
+use url::ParseError;
 use url::{Host, Url};
 
 use crate::coroutine::DiscoveryDnsIo;
@@ -359,7 +361,7 @@ impl<'a> DiscoveryDns<'a> {
 
         self.close(io).await;
 
-        if !reused || matches!(err, NetError::TimedOut | NetError::Interrupted) {
+        if !dns_ask_again(reused, &err) {
             return Err(DiscoveryDnsExchangeError::Net(err));
         }
 
@@ -458,7 +460,7 @@ impl DiscoveryDnsRcode {
 /// a scheme pass through (e.g. an RFC 8484 `https://…/dns-query`
 /// resolver), bare `host:port` values become `tcp://host:port`.
 #[cfg(feature = "cli")]
-pub(crate) fn resolver_url(server: &str) -> Result<Url, url::ParseError> {
+pub(crate) fn resolver_url(server: &str) -> Result<Url, ParseError> {
     use alloc::format;
 
     if server.contains("://") {
@@ -519,6 +521,14 @@ pub(crate) fn dns_query(name: &str, qtype: QType, id: u16) -> Result<Vec<u8>, Dn
         .map_err(DnsQueryError::TooLarge)?;
 
     Ok(builder.finish().as_bytes().to_vec())
+}
+
+/// Whether a query whose exchange failed with `err` is asked again on a
+/// new connection: only when the connection was a kept one, which the
+/// resolver may have closed since, and the failure is no deadline passed
+/// or interruption, which a new connection would meet as well.
+fn dns_ask_again(reused: bool, err: &NetError) -> bool {
+    reused && !matches!(err, NetError::TimedOut | NetError::Interrupted)
 }
 
 /// The endpoint of a `tcp://host:port` resolver: its host, an IPv6
@@ -785,7 +795,16 @@ fn system_nameserver() -> Option<IpAddr> {
 
 #[cfg(test)]
 mod tests {
-    use crate::shared::dns::absolute_name;
+    use alloc::vec::Vec;
+
+    use domain::new::base::QType;
+    use io_net::{NetError, connect::NetEndpoint};
+    use url::Url;
+
+    use crate::shared::dns::{
+        DiscoveryDnsExchangeError, absolute_name, answer, dns_answers, dns_ask_again, dns_query,
+        tcp_endpoint,
+    };
 
     #[test]
     fn an_internationalized_name_is_made_absolute_in_its_a_label_form() {
@@ -797,5 +816,91 @@ mod tests {
             absolute_name("_imaps._tcp.example.org"),
             "_imaps._tcp.example.org."
         );
+    }
+
+    /// A resolver given as an IPv6 address is connected to without the
+    /// brackets of its URL.
+    #[test]
+    fn an_ipv6_resolver_connects_without_brackets() {
+        let resolver: Url = "tcp://[2606:4700:4700::1111]:53".parse().unwrap();
+
+        let Some(NetEndpoint::Tcp { host, port }) = tcp_endpoint(&resolver) else {
+            panic!("expected a TCP endpoint");
+        };
+        assert_eq!(host, "2606:4700:4700::1111");
+        assert_eq!(port, 53);
+    }
+
+    #[test]
+    fn a_response_not_echoing_the_question_answers_nothing() {
+        let question = dns_query("example.org", QType::TXT, 1)
+            .ok()
+            .expect("a query");
+        assert!(dns_answers(&question, &stamp(&question, &header(0))));
+
+        let mut no_qr = stamp(&question, &header(0));
+        no_qr[2] &= 0x7F;
+        assert!(!dns_answers(&question, &no_qr), "QR bit unset");
+
+        let other = dns_query("example.net", QType::TXT, 1)
+            .ok()
+            .expect("a query");
+        let other = stamp(&other, &header(0));
+        assert!(!dns_answers(&question, &other), "another question");
+
+        let mut other_type = stamp(&question, &header(0));
+        let qtype = other_type.len() - 3;
+        other_type[qtype] = 1;
+        assert!(!dns_answers(&question, &other_type), "another type");
+
+        assert!(!dns_answers(&question, &header(0)), "no question");
+        assert!(!dns_answers(&question, &[0, 1, 0x81]), "no header");
+
+        let mut shouting = stamp(&question, &header(0));
+        shouting[13..20].copy_from_slice(b"EXAMPLE");
+        assert!(
+            dns_answers(&question, &shouting),
+            "names compare without case"
+        );
+
+        assert!(
+            dns_answers(&question, &header(2)),
+            "a failure may leave its question out"
+        );
+        let failed = answer(header(2));
+        assert!(
+            matches!(failed, Err(DiscoveryDnsExchangeError::Rcode(_))),
+            "{failed:?}"
+        );
+    }
+
+    /// A query is asked again on a new connection only when the one it
+    /// failed on was kept, and the failure was neither a deadline passed
+    /// nor an interruption.
+    #[test]
+    fn only_a_kept_connection_lost_is_asked_again() {
+        assert!(!dns_ask_again(false, &NetError::TimedOut));
+        assert!(!dns_ask_again(false, &NetError::Eof));
+        assert!(dns_ask_again(true, &NetError::Eof));
+        assert!(!dns_ask_again(true, &NetError::TimedOut));
+        assert!(!dns_ask_again(true, &NetError::Interrupted));
+    }
+
+    /// A response header of `rcode` with id 1, the QR and RA bits set and
+    /// no section.
+    fn header(rcode: u8) -> Vec<u8> {
+        vec![0, 1, 0x81, 0x80 | rcode, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    /// The bare `message` (a header and its records) as the answer to
+    /// `query`: its id, one question, the question of `query`.
+    fn stamp(query: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut stamped = query[..2].to_vec();
+        stamped.extend_from_slice(&message[2..4]);
+        stamped.extend_from_slice(&[0, 1]);
+        stamped.extend_from_slice(&message[6..12]);
+        stamped.extend_from_slice(&query[12..]);
+        stamped.extend_from_slice(&message[12..]);
+        stamped
     }
 }

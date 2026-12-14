@@ -36,7 +36,7 @@ pub(crate) mod redirect;
 
 use io_free::{vocab, vocab::Yields};
 use io_http::coroutine::{HttpRedirectDecide, HttpSend};
-use io_net::{NetClose, NetRead, NetWrite, connect::NetConnect};
+use io_net::{NetClose, NetRead, NetWrite, connect::NetConnect, net_group};
 
 /// How many redirects a discovery probe follows at most, whatever its
 /// host decides.
@@ -44,7 +44,7 @@ pub const DISCOVERY_MAX_REDIRECTS: usize = 5;
 
 vocab! {
     Discovery, DiscoveryYield, DiscoveryOutput {
-        Net(group io_net::net_group),
+        Net(group net_group),
         Send(HttpSend),
         RedirectDecide(HttpRedirectDecide),
     }

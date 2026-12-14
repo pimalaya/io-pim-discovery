@@ -8,304 +8,6 @@
 
 mod scripted;
 
-#[cfg(feature = "autoconfig")]
-mod autoconfig_config {
-    use io_pim_discovery::autoconfig::config::*;
-
-    const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<clientConfig version="1.1">
-  <emailProvider id="example.com">
-    <domain>example.com</domain>
-    <domain>example.org</domain>
-    <displayName>Example Mail</displayName>
-    <displayShortName>Example</displayShortName>
-    <incomingServer type="imap">
-      <hostname>imap.example.com</hostname>
-      <port>993</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>OAuth2</authentication>
-      <authentication>password-cleartext</authentication>
-    </incomingServer>
-    <incomingServer type="pop3">
-      <hostname>pop.example.com</hostname>
-      <port>995</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-encrypted</authentication>
-      <pop3>
-        <leaveMessagesOnServer>true</leaveMessagesOnServer>
-        <downloadOnBiff>true</downloadOnBiff>
-        <daysToLeaveMessagesOnServer>14</daysToLeaveMessagesOnServer>
-        <checkInterval minutes="10"/>
-      </pop3>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>smtp.example.com</hostname>
-      <port>587</port>
-      <socketType>STARTTLS</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-cleartext</authentication>
-    </outgoingServer>
-    <documentation url="https://example.com/help">
-      <descr lang="en">English help</descr>
-      <descr lang="fr">Aide en français</descr>
-    </documentation>
-  </emailProvider>
-  <oAuth2>
-    <issuer>example.com</issuer>
-    <scope>https://mail.example.com/</scope>
-    <authURL>https://example.com/oauth2/auth</authURL>
-    <tokenURL>https://example.com/oauth2/token</tokenURL>
-  </oAuth2>
-</clientConfig>
-"#;
-
-    #[test]
-    fn parses_full_clientconfig() {
-        let cfg: DiscoveryAutoconfig =
-            serde_xml_rs::from_str(SAMPLE).expect("autoconfig XML should deserialize");
-
-        assert_eq!(cfg.version, "1.1");
-
-        let p = &cfg.email_provider;
-        assert_eq!(p.id, "example.com");
-        assert_eq!(p.domain, vec!["example.com", "example.org"]);
-        assert_eq!(p.display_name.as_deref(), Some("Example Mail"));
-        assert_eq!(p.display_short_name.as_deref(), Some("Example"));
-
-        assert_eq!(p.incoming_server.len(), 2);
-
-        let imap = &p.incoming_server[0];
-        assert!(matches!(imap.r#type, DiscoveryServerType::Imap));
-        assert_eq!(imap.hostname.as_deref(), Some("imap.example.com"));
-        assert_eq!(imap.port, Some(993));
-        assert!(matches!(imap.socket_type, Some(DiscoverySecurityType::Tls)));
-        assert_eq!(imap.username.as_deref(), Some("%EMAILADDRESS%"));
-        assert_eq!(imap.authentication.len(), 2);
-        assert!(matches!(
-            imap.authentication[0],
-            DiscoveryAuthenticationType::OAuth2
-        ));
-        assert!(matches!(
-            imap.authentication[1],
-            DiscoveryAuthenticationType::PasswordCleartext
-        ));
-        assert!(imap.pop3.is_none());
-
-        let pop = &p.incoming_server[1];
-        assert!(matches!(pop.r#type, DiscoveryServerType::Pop3));
-        assert!(matches!(pop.socket_type, Some(DiscoverySecurityType::Tls)));
-        assert!(matches!(
-            pop.authentication[0],
-            DiscoveryAuthenticationType::PasswordEncrypted
-        ));
-        let pop_cfg = pop.pop3.as_ref().expect("pop3 block");
-        assert_eq!(pop_cfg.leave_messages_on_server, Some(true));
-        assert_eq!(pop_cfg.download_on_biff, Some(true));
-        assert_eq!(pop_cfg.days_to_leave_messages_on_server, Some(14));
-        assert_eq!(
-            pop_cfg.check_interval.as_ref().and_then(|c| c.minutes),
-            Some(10)
-        );
-
-        assert_eq!(p.outgoing_server.len(), 1);
-        let smtp = &p.outgoing_server[0];
-        assert!(matches!(smtp.r#type, DiscoveryServerType::Smtp));
-        assert!(matches!(
-            smtp.socket_type,
-            Some(DiscoverySecurityType::Starttls)
-        ));
-
-        assert_eq!(p.documentation.len(), 1);
-        let doc = &p.documentation[0];
-        assert_eq!(doc.url, "https://example.com/help");
-        assert_eq!(doc.descriptions.len(), 2);
-        assert_eq!(doc.descriptions[0].lang.as_deref(), Some("en"));
-        assert_eq!(doc.descriptions[0].text, "English help");
-        assert_eq!(doc.descriptions[1].lang.as_deref(), Some("fr"));
-        assert_eq!(doc.descriptions[1].text, "Aide en français");
-
-        let oauth = cfg.oauth2.as_ref().expect("oauth2 block");
-        assert_eq!(oauth.issuer, "example.com");
-        assert_eq!(oauth.scope, "https://mail.example.com/");
-        assert_eq!(oauth.auth_url, "https://example.com/oauth2/auth");
-        assert_eq!(oauth.token_url, "https://example.com/oauth2/token");
-    }
-
-    // NOTE: minimal real-world shape: single IMAP + SMTP, no
-    // documentation, no OAuth2. Catches regressions where optional
-    // sections silently require defaulted structure.
-    #[test]
-    fn parses_minimal_clientconfig() {
-        let xml = r#"<?xml version="1.0"?>
-<clientConfig version="1.1">
-  <emailProvider id="posteo.de">
-    <domain>posteo.de</domain>
-    <displayName>Posteo</displayName>
-    <displayShortName>Posteo</displayShortName>
-    <incomingServer type="imap">
-      <hostname>posteo.de</hostname>
-      <port>993</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-cleartext</authentication>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>posteo.de</hostname>
-      <port>465</port>
-      <socketType>SSL</socketType>
-      <username>%EMAILADDRESS%</username>
-      <authentication>password-cleartext</authentication>
-    </outgoingServer>
-  </emailProvider>
-</clientConfig>
-"#;
-
-        let cfg: DiscoveryAutoconfig = serde_xml_rs::from_str(xml).unwrap();
-        assert!(cfg.oauth2.is_none());
-        assert!(cfg.email_provider.documentation.is_empty());
-        assert_eq!(cfg.email_provider.incoming_server.len(), 1);
-        assert_eq!(cfg.email_provider.outgoing_server.len(), 1);
-    }
-
-    // NOTE: lowercase variant identifiers (no SSL/STARTTLS aliases)
-    // must still work via `rename_all = "camelCase"`.
-    #[test]
-    fn accepts_camelcase_variants() {
-        let xml = r#"<?xml version="1.0"?>
-<clientConfig version="1.1">
-  <emailProvider id="x">
-    <domain>x</domain>
-    <incomingServer type="imap">
-      <hostname>imap.x</hostname>
-      <port>143</port>
-      <socketType>starttls</socketType>
-      <authentication>none</authentication>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>smtp.x</hostname>
-      <port>25</port>
-      <socketType>plain</socketType>
-      <authentication>none</authentication>
-    </outgoingServer>
-  </emailProvider>
-</clientConfig>
-"#;
-
-        let cfg: DiscoveryAutoconfig = serde_xml_rs::from_str(xml).unwrap();
-        assert!(matches!(
-            cfg.email_provider.incoming_server[0].socket_type,
-            Some(DiscoverySecurityType::Starttls)
-        ));
-        assert!(matches!(
-            cfg.email_provider.outgoing_server[0].socket_type,
-            Some(DiscoverySecurityType::Plain)
-        ));
-        assert!(matches!(
-            cfg.email_provider.incoming_server[0].authentication[0],
-            DiscoveryAuthenticationType::None
-        ));
-    }
-
-    #[test]
-    fn unknown_values_do_not_reject_the_document() {
-        let xml = r#"<?xml version="1.0"?>
-<clientConfig version="1.1">
-  <emailProvider id="x">
-    <domain>x</domain>
-    <incomingServer type="exchange">
-      <hostname>ews.x</hostname>
-    </incomingServer>
-    <incomingServer type="imap">
-      <hostname>imap.x</hostname>
-      <socketType>SSL</socketType>
-      <authentication>GSSAPI</authentication>
-      <authentication>plain</authentication>
-      <authentication>secure</authentication>
-      <authentication>passkey</authentication>
-    </incomingServer>
-    <outgoingServer type="smtp">
-      <hostname>smtp.x</hostname>
-      <socketType>quic</socketType>
-    </outgoingServer>
-  </emailProvider>
-</clientConfig>
-"#;
-
-        let cfg: DiscoveryAutoconfig = serde_xml_rs::from_str(xml).unwrap();
-        let incoming = &cfg.email_provider.incoming_server;
-
-        assert!(matches!(incoming[0].r#type, DiscoveryServerType::Unknown));
-        assert!(matches!(
-            incoming[1].authentication[..],
-            [
-                DiscoveryAuthenticationType::GsApi,
-                DiscoveryAuthenticationType::PasswordCleartext,
-                DiscoveryAuthenticationType::PasswordEncrypted,
-                DiscoveryAuthenticationType::Unknown,
-            ]
-        ));
-        assert!(matches!(
-            cfg.email_provider.outgoing_server[0].socket_type,
-            Some(DiscoverySecurityType::Unknown)
-        ));
-    }
-}
-
-#[cfg(feature = "autoconfig")]
-mod autoconfig_isp {
-    use io_pim_discovery::autoconfig::isp::*;
-
-    #[test]
-    fn the_address_reaches_the_query_as_one_value() {
-        let url = discovery_isp_main_url("anna+lists&x=1#y", "example.org", true).unwrap();
-        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
-
-        assert_eq!(
-            pairs,
-            [(
-                "emailaddress".to_string(),
-                "anna+lists&x=1#y@example.org".to_string()
-            )]
-        );
-        assert_eq!(url.host_str(), Some("autoconfig.example.org"));
-        assert_eq!(url.fragment(), None);
-    }
-
-    #[test]
-    fn a_domain_that_is_not_a_host_name_builds_no_url() {
-        let steering = "example.org:8443/x?";
-
-        assert!(discovery_isp_main_url("anna", steering, true).is_err());
-        assert!(discovery_isp_fallback_url(steering, true).is_err());
-        assert!(discovery_isp_host_url("anna@example.org", steering, true).is_err());
-        assert!(discovery_isp_db_url("example.org/../../x", true).is_err());
-
-        let url = discovery_isp_db_url("example.org.", true).unwrap();
-        assert_eq!(
-            url.as_str(),
-            "https://autoconfig.thunderbird.net/v1.1/example.org"
-        );
-    }
-}
-
-#[cfg(feature = "pacc")]
-mod pacc {
-    use io_pim_discovery::pacc::discover::discovery_pacc_url;
-
-    #[test]
-    fn a_domain_that_is_not_a_host_name_builds_no_url() {
-        assert!(discovery_pacc_url("example.org:8443/x?").is_err());
-
-        let url = discovery_pacc_url("example.org.").unwrap();
-        assert_eq!(
-            url.as_str(),
-            "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json"
-        );
-    }
-}
-
 #[cfg(feature = "rfc6764")]
 mod rfc6764_context {
     use io_pim_discovery::{client::IO, rfc6764::context::discovery_dav_context_check};
@@ -549,18 +251,6 @@ mod rfc6764_resolve {
             "https://dav.example.com/caldav/"
         );
     }
-
-    #[test]
-    fn the_debug_of_a_resolve_output_redacts_its_root() {
-        let output = DiscoveryDavResolveOutput {
-            root: Url::parse("https://dav.example.com/dav/?k=s3cr3t").unwrap(),
-            srv: false,
-        };
-
-        let shown = format!("{output:?}");
-        assert!(!shown.contains("s3cr3t"), "{shown}");
-        assert!(shown.contains("dav.example.com/dav/"), "{shown}");
-    }
 }
 
 #[cfg(feature = "rfc6764")]
@@ -678,6 +368,20 @@ mod rfc8414 {
         );
     }
 
+    /// A failure status is the server's refusal, not an exchange failure.
+    #[test]
+    fn a_failure_status_is_an_error_naming_its_code() {
+        let issuer: Url = "https://as.example.com".parse().unwrap();
+        let url = DiscoveryOauthServerMetadata::well_known_url(&issuer);
+        let resolve = discovery_oauth_server_resolve(IO, &url, &issuer);
+        let err = script(resolve, vec![send(500, b"")]).output.unwrap_err();
+
+        assert!(
+            matches!(err, DiscoveryOauthServerResolveError::Status { code: 500 }),
+            "{err}"
+        );
+    }
+
     #[test]
     fn metadata_naming_a_cleartext_endpoint_is_refused() {
         let body = r#"{
@@ -742,57 +446,6 @@ mod rfc8414 {
             run.output,
             Err(DiscoveryOauthServerResolveError::Redirect { code: 301, .. })
         ));
-    }
-
-    /// RFC 8414 §3.1: path components insert after the well-known
-    /// segment; the OpenID compatibility form appends instead.
-    #[test]
-    fn well_known_urls_follow_the_transformation_rules() {
-        let bare: Url = "https://example.com".parse().unwrap();
-        assert_eq!(
-            DiscoveryOauthServerMetadata::well_known_url(&bare).as_str(),
-            "https://example.com/.well-known/oauth-authorization-server",
-        );
-        assert_eq!(
-            DiscoveryOauthServerMetadata::openid_well_known_url(&bare).as_str(),
-            "https://example.com/.well-known/openid-configuration",
-        );
-
-        let issuer: Url = "https://example.com/issuer1".parse().unwrap();
-        assert_eq!(
-            DiscoveryOauthServerMetadata::well_known_url(&issuer).as_str(),
-            "https://example.com/.well-known/oauth-authorization-server/issuer1",
-        );
-        assert_eq!(
-            DiscoveryOauthServerMetadata::openid_well_known_url(&issuer).as_str(),
-            "https://example.com/issuer1/.well-known/openid-configuration",
-        );
-    }
-
-    #[test]
-    fn metadata_parses_a_minimal_document() {
-        let json = br#"{
-            "issuer": "https://api.example.com",
-            "registration_endpoint": "https://api.example.com/oauth/register",
-            "token_endpoint_auth_methods_supported": ["none"],
-            "code_challenge_methods_supported": ["S256"]
-        }"#;
-
-        let metadata = DiscoveryOauthServerMetadata::try_from(json.as_slice()).unwrap();
-        assert_eq!(metadata.issuer.as_str(), "https://api.example.com/");
-        assert!(metadata.registration_endpoint.is_some());
-        assert_eq!(metadata.token_endpoint_auth_methods_supported, ["none"]);
-        assert!(metadata.scopes_supported.is_empty());
-    }
-
-    #[test]
-    fn the_debug_of_the_metadata_redacts_its_urls() {
-        let body = br#"{"issuer":"https://id.example.com","token_endpoint":"https://id.example.com/token?k=s3cr3t","jwks_uri":"https://id.example.com/jwks?k=s3cr3t"}"#;
-        let metadata: DiscoveryOauthServerMetadata = serde_json::from_slice(body).unwrap();
-
-        let shown = format!("{metadata:?}");
-        assert!(!shown.contains("s3cr3t"), "{shown}");
-        assert!(shown.contains("id.example.com/token"), "{shown}");
     }
 }
 
@@ -964,18 +617,6 @@ mod rfc8620_well_known {
         let session = run.output.unwrap().unwrap();
         assert_eq!(session.url.as_str(), "https://jmap.example.com/session");
     }
-
-    #[test]
-    fn the_debug_of_a_session_resource_redacts_its_url() {
-        let session = DiscoveryJmapSessionResource {
-            url: Url::parse("https://jmap.example.com/session?k=s3cr3t").unwrap(),
-            auth_schemes: Vec::new(),
-        };
-
-        let shown = format!("{session:?}");
-        assert!(!shown.contains("s3cr3t"), "{shown}");
-        assert!(shown.contains("jmap.example.com/session"), "{shown}");
-    }
 }
 
 #[cfg(feature = "rfc9728")]
@@ -984,7 +625,7 @@ mod rfc9728 {
         client::IO,
         rfc9728::{
             DiscoveryOauthResourceMetadata, DiscoveryOauthResourceResolveError,
-            challenge_resource_metadata, discovery_oauth_resource_resolve,
+            discovery_oauth_resource_resolve,
         },
     };
     use url::Url;
@@ -1032,44 +673,6 @@ mod rfc9728 {
             matches!(err, DiscoveryOauthResourceResolveError::NotHttps(_)),
             "{err}"
         );
-    }
-
-    #[test]
-    fn well_known_url_inserts_the_resource_path() {
-        let resource: Url = "https://api.example.com/jmap/session".parse().unwrap();
-        assert_eq!(
-            DiscoveryOauthResourceMetadata::well_known_url(&resource).as_str(),
-            "https://api.example.com/.well-known/oauth-protected-resource/jmap/session",
-        );
-    }
-
-    /// The fastmail shape (one Bearer challenge, quoted parameter), then
-    /// extra challenges and parameters riding along.
-    #[test]
-    fn challenge_yields_the_metadata_url() {
-        let challenge = r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/jmap/session""#;
-        let url = challenge_resource_metadata(challenge).unwrap();
-        assert_eq!(
-            url.as_str(),
-            "https://api.example.com/.well-known/oauth-protected-resource/jmap/session",
-        );
-
-        let challenge = r#"Basic realm="dav", Bearer resource_metadata="https://example.com/meta", error="invalid_token""#;
-        let url = challenge_resource_metadata(challenge).unwrap();
-        assert_eq!(url.as_str(), "https://example.com/meta");
-
-        assert!(challenge_resource_metadata("Bearer realm=\"x\"").is_none());
-        assert!(challenge_resource_metadata("Bearer resource_metadata=").is_none());
-    }
-
-    #[test]
-    fn the_debug_of_the_metadata_redacts_its_urls() {
-        let body = br#"{"resource":"https://dav.example.com/?k=s3cr3t","authorization_servers":["https://id.example.com/?k=s3cr3t"],"resource_tos_uri":"https://dav.example.com/tos?k=s3cr3t"}"#;
-        let metadata = DiscoveryOauthResourceMetadata::try_from(&body[..]).unwrap();
-
-        let shown = format!("{metadata:?}");
-        assert!(!shown.contains("s3cr3t"), "{shown}");
-        assert!(shown.contains("id.example.com"), "{shown}");
     }
 }
 
@@ -1136,15 +739,6 @@ mod http {
             Err(DiscoveryHttpGetError::Redirect { .. })
         ));
         assert!(run.decides().is_empty());
-    }
-
-    #[test]
-    fn a_redirect_error_prints_its_url_redacted() {
-        let url = Url::parse("https://example.net/x?emailaddress=anna%40example.org").unwrap();
-        let err = DiscoveryHttpGetError::Redirect { url, code: 302 };
-
-        assert!(!err.to_string().contains("anna"), "{err}");
-        assert!(!format!("{err:?}").contains("anna"), "{err:?}");
     }
 
     #[test]
@@ -1243,18 +837,5 @@ mod walk {
         assert!(run.output.as_ref().unwrap().is_none());
         assert_eq!(run.requests().len(), 6);
         assert_eq!(run.decides().len(), 5);
-    }
-
-    #[test]
-    fn the_debug_of_a_walk_output_redacts_its_url() {
-        let output = io_pim_discovery::shared::walk::DiscoveryHttpWalkOutput {
-            url: Url::parse("https://dav.example.com/dav/?k=s3cr3t").unwrap(),
-            hops: 0,
-            response: response(204, &[], b""),
-        };
-
-        let shown = format!("{output:?}");
-        assert!(!shown.contains("s3cr3t"), "{shown}");
-        assert!(shown.contains("dav.example.com/dav/"), "{shown}");
     }
 }

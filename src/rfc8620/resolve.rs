@@ -24,7 +24,7 @@ use alloc::{
 use io_free::io::Io;
 use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
-use url::{Host, Url};
+use url::{Host, ParseError, Url};
 
 use crate::{
     coroutine::DiscoveryIo,
@@ -44,7 +44,7 @@ pub enum DiscoveryJmapResolveError {
     WellKnownProbe(DiscoveryJmapWellKnownError),
     /// The domain or the SRV record yielded a host/port that is not a
     /// host name, or a URL that could not be parsed.
-    InvalidOrigin(String, url::ParseError),
+    InvalidOrigin(String, ParseError),
     /// No JMAP session resource was found at the resolved origin.
     NotFound(Url),
 }

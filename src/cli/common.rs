@@ -234,3 +234,51 @@ fn trust_name(trust: DiscoveryConfigTrust) -> &'static str {
         DiscoveryConfigTrust::Unauthenticated => "unauthenticated",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec};
+
+    use crate::{
+        cli::common::ConfigsOutput,
+        compose::config::{
+            DiscoveryAuthMethod, DiscoveryConfigSource, DiscoveryConfigTrust, DiscoveryEndpoint,
+            DiscoverySecurity, DiscoveryService, DiscoveryServiceConfig,
+        },
+    };
+
+    #[test]
+    fn prints_configs_as_columns_with_network_values_sanitized() {
+        let configs = vec![
+            DiscoveryServiceConfig {
+                service: DiscoveryService::Imap,
+                endpoint: DiscoveryEndpoint::Tcp {
+                    host: "imap.example.org".into(),
+                    port: 993,
+                    security: DiscoverySecurity::Tls,
+                },
+                username: Some("a\u{1b}[2Jb".into()),
+                auth: vec![DiscoveryAuthMethod::Password],
+                source: DiscoveryConfigSource::Srv,
+                resolved: false,
+                trust: DiscoveryConfigTrust::Unauthenticated,
+            },
+            DiscoveryServiceConfig {
+                service: DiscoveryService::Jmap,
+                endpoint: DiscoveryEndpoint::Http("https://example.org/jmap".into()),
+                username: None,
+                auth: vec![],
+                source: DiscoveryConfigSource::Jmap,
+                resolved: false,
+                trust: DiscoveryConfigTrust::Domain,
+            },
+        ];
+
+        let expected = "\
+SERVICE  ENDPOINT                    USERNAME  SOURCE  TRUST            AUTH
+imap     imap.example.org:993 (SSL)  a\u{fffd}[2Jb    srv     unauthenticated  password
+jmap     https://example.org/jmap    -         jmap    domain           -
+";
+        assert_eq!(ConfigsOutput(configs).to_string(), expected);
+    }
+}

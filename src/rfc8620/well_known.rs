@@ -26,7 +26,7 @@ use io_http::{
     coroutine::HttpSendError, rfc3986::redact::HttpUrlLog, rfc9110::request::HttpRequest,
 };
 use log::trace;
-use serde_json::Value;
+use serde_json::{Value, from_slice};
 use url::Url;
 
 use crate::{coroutine::DiscoveryHttpIo, rfc9110::auth_schemes, shared::walk::discovery_http_walk};
@@ -134,7 +134,7 @@ pub async fn discovery_jmap_well_known_probe<V: DiscoveryHttpIo>(
 /// object whose `capabilities` hold the core capability, with an
 /// `apiUrl` string.
 fn is_session(body: &[u8]) -> bool {
-    let Ok(session) = serde_json::from_slice::<Value>(body) else {
+    let Ok(session) = from_slice::<Value>(body) else {
         return false;
     };
 
@@ -144,4 +144,25 @@ fn is_session(body: &[u8]) -> bool {
         .is_some_and(|capabilities| capabilities.contains_key(JMAP_CORE));
 
     core && session.get("apiUrl").is_some_and(Value::is_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, vec::Vec};
+
+    use url::Url;
+
+    use crate::rfc8620::well_known::DiscoveryJmapSessionResource;
+
+    #[test]
+    fn the_debug_of_a_session_resource_redacts_its_url() {
+        let session = DiscoveryJmapSessionResource {
+            url: Url::parse("https://jmap.example.com/session?k=s3cr3t").unwrap(),
+            auth_schemes: Vec::new(),
+        };
+
+        let shown = format!("{session:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("jmap.example.com/session"), "{shown}");
+    }
 }

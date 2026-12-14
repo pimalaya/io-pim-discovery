@@ -32,6 +32,7 @@ use base64_codec::codec::Base64Codec;
 use io_free::io::Io;
 use io_http::rfc3986::redact::HttpUrlLog;
 use log::trace;
+use serde_json::from_slice;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::{Host, ParseError, Url};
@@ -221,7 +222,7 @@ pub async fn discovery_pacc_resolve<V: DiscoveryIo>(
             continue;
         }
 
-        let config = serde_json::from_slice(&raw_body).map_err(DiscoveryPaccError::Json)?;
+        let config = from_slice(&raw_body).map_err(DiscoveryPaccError::Json)?;
 
         return Ok(DiscoveryPaccOutput {
             url: fetched.url,
@@ -230,4 +231,20 @@ pub async fn discovery_pacc_resolve<V: DiscoveryIo>(
     }
 
     Err(DiscoveryPaccError::NoValidTxtRecord)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pacc::discover::discovery_pacc_url;
+
+    #[test]
+    fn a_domain_that_is_not_a_host_name_builds_no_url() {
+        assert!(discovery_pacc_url("example.org:8443/x?").is_err());
+
+        let url = discovery_pacc_url("example.org.").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json"
+        );
+    }
 }

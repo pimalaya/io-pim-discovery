@@ -101,3 +101,31 @@ pub async fn discovery_http_walk<V: DiscoveryHttpIo>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, vec::Vec};
+
+    use io_http::rfc9110::{response::HttpResponse, status::HttpStatusCode};
+    use url::Url;
+
+    use crate::shared::walk::DiscoveryHttpWalkOutput;
+
+    #[test]
+    fn the_debug_of_a_walk_output_redacts_its_url() {
+        let output = DiscoveryHttpWalkOutput {
+            url: Url::parse("https://dav.example.com/dav/?k=s3cr3t").unwrap(),
+            hops: 0,
+            response: HttpResponse {
+                status: HttpStatusCode(204),
+                version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        };
+
+        let shown = format!("{output:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("dav.example.com/dav/"), "{shown}");
+    }
+}

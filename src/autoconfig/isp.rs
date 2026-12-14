@@ -19,6 +19,7 @@ use alloc::{
 
 use io_free::io::Io;
 use io_http::rfc3986::redact::HttpUrlLog;
+use serde_xml_rs::from_str;
 use url::{Host, ParseError, Url};
 
 use crate::{
@@ -169,10 +170,49 @@ pub async fn discovery_isp_get<V: DiscoveryHttpIo>(
 ) -> Result<DiscoveryIspOutput, DiscoveryIspError> {
     let output = discovery_http_get(io, url).await?;
     let body = String::from_utf8(output.body).map_err(DiscoveryIspError::Utf8)?;
-    let config = serde_xml_rs::from_str(&body).map_err(DiscoveryIspError::Xml)?;
+    let config = from_str(&body).map_err(DiscoveryIspError::Xml)?;
 
     Ok(DiscoveryIspOutput {
         url: output.url,
         config,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec::Vec};
+
+    use crate::autoconfig::isp::*;
+
+    #[test]
+    fn the_address_reaches_the_query_as_one_value() {
+        let url = discovery_isp_main_url("anna+lists&x=1#y", "example.org", true).unwrap();
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+
+        assert_eq!(
+            pairs,
+            [(
+                "emailaddress".to_string(),
+                "anna+lists&x=1#y@example.org".to_string()
+            )]
+        );
+        assert_eq!(url.host_str(), Some("autoconfig.example.org"));
+        assert_eq!(url.fragment(), None);
+    }
+
+    #[test]
+    fn a_domain_that_is_not_a_host_name_builds_no_url() {
+        let steering = "example.org:8443/x?";
+
+        assert!(discovery_isp_main_url("anna", steering, true).is_err());
+        assert!(discovery_isp_fallback_url(steering, true).is_err());
+        assert!(discovery_isp_host_url("anna@example.org", steering, true).is_err());
+        assert!(discovery_isp_db_url("example.org/../../x", true).is_err());
+
+        let url = discovery_isp_db_url("example.org.", true).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://autoconfig.thunderbird.net/v1.1/example.org"
+        );
+    }
 }

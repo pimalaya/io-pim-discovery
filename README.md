@@ -4,8 +4,8 @@ PIM discovery CLI and client library for Rust
 
 This project is composed of 3 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole discovery logic, run by any host, blocking or async (`client` feature, plus one feature per mechanism, each implying `client`)
-- Mid-level **commands**: `DiscoveryRun` and `DiscoveryRunAsync`, io-free's runners extended with one command per coroutine, called on the application's `app!` catalogue, whose net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one) owns the sockets, the TLS and the proxy; under `std`, the parallel compose orchestrator running them
+- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/io-free/io-free) containing the whole discovery logic, run by any host, blocking or async (`client` feature, plus one feature per mechanism, each implying `client`)
+- Mid-level **commands**: `DiscoveryRun` and `DiscoveryRunAsync`, io-free's runners extended with one command per coroutine, called on the application's `app!` catalogue, whose net module ([io-net-std](https://github.com/io-free/io-net-std) ships one) owns the sockets, the TLS and the proxy; under `std`, the parallel compose orchestrator running them
 - High-level **CLI**, an application running the orchestrator on a catalogue of its own (`cli` feature)
 
 ## Table of contents

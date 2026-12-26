@@ -1,3 +1,5 @@
+//! # Mail SRV services
+//!
 //! SRV service records produced by RFC 6186 mail service discovery.
 
 use alloc::string::String;

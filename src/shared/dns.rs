@@ -1,21 +1,36 @@
 //! # Shared DNS module
 //!
-//! [`DiscoveryDnsExchange`] carries one DNS message to the resolver and back,
-//! picking the transport from the resolver URL scheme: RFC 1035
-//! §4.2.2 length-prefixed framing over a `tcp://host:port` resolver,
-//! or an RFC 8484 DNS-over-HTTPS POST against an
+//! The DNS transport every lookup goes through, picked from the
+//! resolver URL scheme: RFC 1035 §4.2.2 length-prefixed framing over
+//! the network requests for a `tcp://host:port` resolver, or an RFC
+//! 8484 DNS-over-HTTPS POST, asked as io-http's `HttpSend`, for an
 //! `https://…/dns-query` resolver (the wire format that always works,
 //! e.g. on mobile networks that block outbound DNS).
 //!
-//! [`DiscoveryDnsTxt`] builds one DNS TXT question on top of it and
-//! parses the response into TXT answer records in the order the
-//! resolver delivered them (RFC 1035 imposes no priority for TXT).
+//! [`discovery_dns_txt_lookup`] asks one TXT question and parses the
+//! answer records in the order the resolver delivered them (RFC 1035
+//! imposes no priority for TXT). [`discovery_dns_probe`] asks one SOA
+//! question only to learn whether the resolver answers.
 //!
-//! Each yielded [`DiscoveryYield::WantsRead`] /
-//! [`DiscoveryYield::WantsWrite`] carries the `resolver` URL so the
-//! runtime can route the bytes to the correct stream.
+//! A coroutine making several lookups (the four SRV lookups of RFC
+//! 6186, say) keeps one TCP connection to the resolver for all of them,
+//! opened at its first lookup and closed when it ends (RFC 7766 §6.2.1).
+//! A lookup on a kept connection the resolver closed in the meantime
+//! is asked again once, on a new connection. A connection whose
+//! exchange failed is closed, so that a late answer never answers the
+//! next question. An RFC 8484 lookup's connection is the host's: a POST
+//! is not idempotent, so io-http's layer does not send it again when a
+//! reused connection is lost before the answer, and the lookup fails.
+//!
+//! Each question over TCP carries an id of its own, counted per
+//! coroutine from 1; an RFC 8484 question carries id 0, as RFC 8484
+//! §4.1 asks for HTTP caching. A response answers only the question
+//! whose id, QR bit and question section it echoes (RFC 1035 §4.1.1,
+//! §7.3): any other fails the lookup and closes the connection. Only
+//! the answer records owned by the name asked, or by a name the answer
+//! section's CNAME chain leads to from it, are read.
 
-use core::mem;
+use core::{error::Error, fmt};
 
 use alloc::{
     boxed::Box,
@@ -39,406 +54,380 @@ use domain::{
     },
     utils::dst::UnsizedCopy,
 };
+use io_free::{buffer::Handle, io::Io};
 use io_http::{
-    coroutine::{HttpCoroutine, HttpCoroutineState},
-    rfc9110::{request::HttpRequest, send::HttpSendYield},
-    rfc9112::send::{Http11Send, Http11SendError},
+    coroutine::{HttpSendError, HttpSendParams, http_send},
+    rfc9110::request::HttpRequest,
 };
-use thiserror::Error;
+use io_net::{
+    NetAsk, NetError,
+    connect::{NetEndpoint, NetProfile},
+};
+use log::{debug, trace};
+#[cfg(feature = "cli")]
+use url::ParseError;
 use url::{Host, Url};
 
-use crate::coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield};
+use crate::coroutine::DiscoveryDnsIo;
 
 /// Default DNS resolver (`host:port`) used by every CLI subcommand
 /// when `--server` is not given.
 #[cfg(feature = "cli")]
 pub(crate) const DNS_SERVER: &str = "1.1.1.1:53";
 
-/// Turns a CLI `--server` value into a resolver URL: values carrying
-/// a scheme pass through (e.g. an RFC 8484 `https://…/dns-query`
-/// resolver), bare `host:port` values become `tcp://host:port`.
-#[cfg(feature = "cli")]
-pub(crate) fn resolver_url(server: &str) -> Result<Url, url::ParseError> {
-    use alloc::format;
-
-    if server.contains("://") {
-        server.parse()
-    } else {
-        format!("tcp://{server}").parse()
-    }
-}
-
 /// Maximum query buffer (in bytes) every DNS coroutine reserves
 /// for building the outgoing message.
 pub(crate) const DNS_QUERY_BUF_SIZE: usize = 4 * 1024;
 
-/// Makes a DNS query name absolute so the `domain` crate accepts it.
-///
-/// The query builders take bare names (`_imap._tcp.example.com`,
-/// `_ua-auto-config.example.com`), but `RevNameBuf`'s parser rejects
-/// relative names (`NameParseError::Relative`, "did not end with
-/// `.`"), so a root dot is appended when it is missing. It rejects
-/// non-ASCII labels too, so an internationalized name is turned into
-/// its A-label form.
-pub(crate) fn absolute_name(name: &str) -> String {
-    let mut name = name.to_string();
-
-    if !name.is_ascii()
-        && let Ok(Host::Domain(ascii)) = Host::parse(&name)
-    {
-        name = ascii;
-    }
-
-    if !name.ends_with('.') {
-        name.push('.');
-    }
-
-    name
-}
-
 /// Errors that can occur during a single DNS message exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryDnsExchangeError {
-    /// The stream reached EOF before a full DNS response arrived.
-    #[error("DNS stream reached EOF before a full response")]
-    Eof,
+    /// The resolver URL is neither `tcp://host:port` nor an `http` or
+    /// `https` URL: no request was asked.
+    InvalidResolver,
+    /// The connection to a `tcp://` resolver could not be opened, was
+    /// lost, or the host failed or interrupted it; the end of the stream
+    /// before a full answer is [`NetError::Eof`].
+    Net(NetError),
     /// The DNS-over-HTTPS POST exchange failed at the HTTP layer.
-    #[error("DNS-over-HTTPS exchange failed")]
-    Http(#[source] Http11SendError),
-    /// The DNS-over-HTTPS resolver answered with a non-2xx status.
-    #[error("DNS-over-HTTPS resolver answered HTTP {0}")]
+    Http(HttpSendError),
+    /// The DNS-over-HTTPS resolver answered with a non-2xx status, a
+    /// redirect included.
     HttpStatus(u16),
     /// The resolver answered with a failure response code.
-    #[error("DNS resolver answered {}", .0.name())]
     Rcode(DiscoveryDnsRcode),
+    /// The response does not answer the question asked: another id, no
+    /// QR bit, or another question section. A late answer to an earlier
+    /// question reads so; the connection is closed.
+    Unmatched,
 }
 
-/// I/O-free coroutine carrying one bare DNS message to the resolver
-/// and back. A `tcp://host:port` resolver speaks RFC 1035 §4.2.2
-/// length-prefixed framing (added and stripped here); an `http(s)://`
-/// resolver speaks RFC 8484 DNS-over-HTTPS (one POST of the message
-/// as `application/dns-message`). Completes with the bare response
-/// message bytes, or with the response code when it is neither
-/// `NOERROR` nor `NXDOMAIN`.
-#[derive(Debug)]
-pub struct DiscoveryDnsExchange {
-    resolver: Url,
-    state: ExchangeState,
-}
-
-#[derive(Debug, Default)]
-enum ExchangeState {
-    /// TCP transport: the framed query still has to be written.
-    TcpWrite(Vec<u8>),
-    /// TCP transport: buffering response bytes until the 2-byte length
-    /// prefix and full body are present.
-    TcpRead(Vec<u8>),
-    /// DNS-over-HTTPS transport: one POST exchange.
-    Http(Box<Http11Send>),
-    /// `Complete` has already been returned.
-    #[default]
-    Done,
-}
-
-impl DiscoveryDnsExchange {
-    /// Builds an exchange of the bare DNS query `message` (no TCP
-    /// length prefix) against `resolver`.
-    pub fn new(message: Vec<u8>, resolver: Url) -> Self {
-        let state = match resolver.scheme() {
-            "http" | "https" => {
-                let request = HttpRequest {
-                    method: "POST".into(),
-                    url: resolver.clone(),
-                    headers: Vec::new(),
-                    body: message,
-                }
-                .header("Content-Type", "application/dns-message")
-                .header("Accept", "application/dns-message");
-
-                ExchangeState::Http(Box::new(Http11Send::new(request)))
+impl fmt::Display for DiscoveryDnsExchangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidResolver => {
+                f.write_str("DNS resolver URL is neither `tcp://host:port` nor an HTTP URL")
             }
-            _ => {
-                let mut framed = Vec::with_capacity(2 + message.len());
-                framed.extend_from_slice(&(message.len() as u16).to_be_bytes());
-                framed.extend_from_slice(&message);
-
-                ExchangeState::TcpWrite(framed)
+            Self::Net(_) => f.write_str("DNS exchange failed"),
+            Self::Http(_) => f.write_str("DNS-over-HTTPS exchange failed"),
+            Self::HttpStatus(status) => {
+                write!(f, "DNS-over-HTTPS resolver answered HTTP {status}")
             }
-        };
-
-        Self { resolver, state }
-    }
-
-    /// The response `message`, or its response code when it is a
-    /// failure (the low nibble of the fourth header byte, RFC 1035
-    /// §4.1.1).
-    fn answer(message: Vec<u8>) -> Result<Vec<u8>, DiscoveryDnsExchangeError> {
-        match message.get(3).map(|flags| DiscoveryDnsRcode(flags & 0x0F)) {
-            Some(rcode) if !rcode.is_answer() => Err(DiscoveryDnsExchangeError::Rcode(rcode)),
-            _ => Ok(message),
+            Self::Rcode(rcode) => write!(f, "DNS resolver answered {}", rcode.name()),
+            Self::Unmatched => f.write_str("DNS response does not answer the question asked"),
         }
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryDnsExchange {
-    type Yield = DiscoveryYield;
-    type Return = Result<Vec<u8>, DiscoveryDnsExchangeError>;
-
-    fn resume(
-        &mut self,
-        mut arg: Option<&[u8]>,
-    ) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match mem::take(&mut self.state) {
-            ExchangeState::TcpWrite(bytes) => {
-                self.state = ExchangeState::TcpRead(Vec::new());
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite {
-                    url: self.resolver.clone(),
-                    bytes,
-                })
-            }
-            ExchangeState::TcpRead(mut response) => {
-                if let Some(bytes) = arg.take() {
-                    if bytes.is_empty() {
-                        return DiscoveryCoroutineState::Complete(Err(
-                            DiscoveryDnsExchangeError::Eof,
-                        ));
-                    }
-
-                    response.extend_from_slice(bytes);
-                }
-
-                if response.len() >= 2 {
-                    let body_len = u16::from_be_bytes([response[0], response[1]]) as usize;
-
-                    if response.len() >= 2 + body_len {
-                        let mut body = response.split_off(2);
-                        body.truncate(body_len);
-                        return DiscoveryCoroutineState::Complete(Self::answer(body));
-                    }
-                }
-
-                self.state = ExchangeState::TcpRead(response);
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead {
-                    url: self.resolver.clone(),
-                })
-            }
-            ExchangeState::Http(mut send) => match send.resume(arg) {
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    self.state = ExchangeState::Http(send);
-                    DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead {
-                        url: self.resolver.clone(),
-                    })
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    self.state = ExchangeState::Http(send);
-                    DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite {
-                        url: self.resolver.clone(),
-                        bytes,
-                    })
-                }
-                // NOTE: a DoH endpoint has no business redirecting a
-                // POSTed query; surface the status instead of chasing.
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { response, .. }) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryDnsExchangeError::HttpStatus(
-                        *response.status,
-                    )))
-                }
-                HttpCoroutineState::Complete(Ok(out)) => {
-                    if !out.response.status.is_success() {
-                        return DiscoveryCoroutineState::Complete(Err(
-                            DiscoveryDnsExchangeError::HttpStatus(*out.response.status),
-                        ));
-                    }
-
-                    DiscoveryCoroutineState::Complete(Self::answer(out.response.body))
-                }
-                HttpCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryDnsExchangeError::Http(err)))
-                }
-            },
-            ExchangeState::Done => panic!("DiscoveryDnsExchange::resume called after completion"),
+impl Error for DiscoveryDnsExchangeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            Self::Http(err) => Some(err),
+            _ => None,
         }
     }
 }
-
-/// Owned DNS TXT answer record returned by [`DiscoveryDnsTxt`].
-pub type TxtRecord = Record<RevNameBuf, Box<Txt>>;
 
 /// Errors that can occur during a single DNS TXT exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DiscoveryDnsTxtError {
     /// The queried domain is not a valid DNS name.
-    #[error("DNS TXT domain `{1}` is not a valid name")]
-    InvalidDomain(#[source] NameParseError, String),
+    InvalidDomain(NameParseError, String),
     /// The built query did not fit in the fixed query buffer.
-    #[error("DNS TXT query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer")]
-    QueryTooLarge(#[source] MessageBuildError),
+    QueryTooLarge(MessageBuildError),
     /// The TXT response could not be parsed.
-    #[error("DNS TXT response could not be parsed")]
     InvalidResponse(String),
     /// The stream reached EOF before a full response arrived.
-    #[error("DNS TXT stream reached EOF before a full response")]
     Eof,
     /// The underlying DNS message exchange failed.
-    #[error("DNS TXT exchange failed")]
-    Exchange(#[source] DiscoveryDnsExchangeError),
+    Exchange(DiscoveryDnsExchangeError),
 }
 
-/// Internal state of the [`DiscoveryDnsTxt`] coroutine.
-#[derive(Debug, Default)]
-enum State {
-    /// First step: the coroutine still has to build the query message.
-    BuildQuery,
-    /// The query is travelling to the resolver and back.
-    Exchange(DiscoveryDnsExchange),
-    /// `Complete` has already been returned.
-    #[default]
-    Done,
-}
-
-/// I/O-free coroutine that exchanges one DNS TXT query/response pair
-/// with the resolver.
-#[derive(Debug)]
-pub struct DiscoveryDnsTxt {
-    domain: String,
-    resolver: Url,
-    state: State,
-}
-
-impl DiscoveryDnsTxt {
-    /// Returns a coroutine ready to build and emit a DNS TXT query
-    /// for `domain` on the first [`resume`]. `resolver` is a
-    /// `tcp://host:port` DNS-over-TCP resolver or an RFC 8484
-    /// `https://…/dns-query` one; it is yielded back on every
-    /// `WantsRead` / `WantsWrite` so the runtime can route the bytes
-    /// to the correct stream.
-    ///
-    /// [`resume`]: DiscoveryDnsTxt::resume
-    pub fn new(domain: impl ToString, resolver: Url) -> Self {
-        Self {
-            domain: domain.to_string(),
-            resolver,
-            state: State::BuildQuery,
+impl fmt::Display for DiscoveryDnsTxtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDomain(_, name) => {
+                write!(f, "DNS TXT domain `{name}` is not a valid name")
+            }
+            Self::QueryTooLarge(_) => write!(
+                f,
+                "DNS TXT query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer"
+            ),
+            Self::InvalidResponse(_) => f.write_str("DNS TXT response could not be parsed"),
+            Self::Eof => f.write_str("DNS TXT stream reached EOF before a full response"),
+            Self::Exchange(_) => f.write_str("DNS TXT exchange failed"),
         }
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryDnsTxt {
-    type Yield = DiscoveryYield;
-    type Return = Result<Vec<TxtRecord>, DiscoveryDnsTxtError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match mem::take(&mut self.state) {
-            State::BuildQuery => {
-                let qname = match absolute_name(&self.domain).parse::<RevNameBuf>() {
-                    Ok(qname) => qname,
-                    Err(err) => {
-                        let domain = mem::take(&mut self.domain);
-                        return DiscoveryCoroutineState::Complete(Err(
-                            DiscoveryDnsTxtError::InvalidDomain(err, domain),
-                        ));
-                    }
-                };
-
-                let mut buf = vec![0u8; DNS_QUERY_BUF_SIZE];
-                let mut compressor = NameCompressor::default();
-                let mut builder = MessageBuilder::new(
-                    &mut buf,
-                    &mut compressor,
-                    U16::new(1),
-                    *HeaderFlags::default().set_rd(true),
-                );
-
-                let q = Question {
-                    qname,
-                    qtype: QType::TXT,
-                    qclass: QClass::IN,
-                };
-
-                if let Err(err) = builder.push_question(&q) {
-                    return DiscoveryCoroutineState::Complete(Err(
-                        DiscoveryDnsTxtError::QueryTooLarge(err),
-                    ));
-                }
-
-                let message = builder.finish().as_bytes().to_vec();
-                let exchange = DiscoveryDnsExchange::new(message, self.resolver.clone());
-
-                self.state = State::Exchange(exchange);
-                self.resume(None)
-            }
-
-            State::Exchange(mut exchange) => match exchange.resume(arg) {
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Exchange(exchange);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(DiscoveryDnsExchangeError::Eof)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryDnsTxtError::Eof))
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryDnsTxtError::Exchange(err)))
-                }
-                DiscoveryCoroutineState::Complete(Ok(response)) => {
-                    let parser = match MessageParser::new(&response) {
-                        Ok(parser) => parser,
-                        Err(err) => {
-                            return DiscoveryCoroutineState::Complete(Err(
-                                DiscoveryDnsTxtError::InvalidResponse(err.to_string()),
-                            ));
-                        }
-                    };
-
-                    let mut records: Vec<TxtRecord> = Vec::new();
-
-                    for item in parser {
-                        let Ok(MessageItem::Answer(record)) = item else {
-                            continue;
-                        };
-
-                        let RecordData::Txt(txt) = record.rdata else {
-                            continue;
-                        };
-
-                        records.push(Record {
-                            rname: record.rname,
-                            rtype: record.rtype,
-                            rclass: record.rclass,
-                            ttl: record.ttl,
-                            rdata: txt.unsized_copy_into(),
-                        });
-                    }
-
-                    DiscoveryCoroutineState::Complete(Ok(records))
-                }
-            },
-
-            State::Done => {
-                panic!("DiscoveryDnsTxt::resume called after completion")
-            }
+impl Error for DiscoveryDnsTxtError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidDomain(err, _) => Some(err),
+            Self::QueryTooLarge(err) => Some(err),
+            Self::Exchange(err) => Some(err),
+            Self::InvalidResponse(_) | Self::Eof => None,
         }
     }
 }
 
 /// Errors that can occur while probing the resolver.
-#[derive(Debug, Error)]
+///
+/// [`Self::Exchange`] is transparent: it shows its inner error's message
+/// and hands on its inner error's source.
+#[derive(Debug)]
 pub enum DiscoveryDnsProbeError {
     /// The probed domain is not a valid DNS name.
-    #[error("DNS probe domain `{1}` is not a valid name")]
-    InvalidDomain(#[source] NameParseError, String),
+    InvalidDomain(NameParseError, String),
     /// The built query did not fit in the fixed query buffer.
-    #[error("DNS probe query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer")]
-    QueryTooLarge(#[source] MessageBuildError),
-    /// The answer is too short to carry a DNS header.
-    #[error("DNS resolver answered {0} bytes, too short for a DNS message")]
-    InvalidResponse(usize),
-    /// No answer came back (connection refused or closed early).
-    #[error("DNS resolver did not answer")]
-    Eof,
+    QueryTooLarge(MessageBuildError),
+    /// No answer came back: the connection was refused, timed out or
+    /// closed early.
+    NoAnswer(NetError),
     /// The underlying DNS message exchange failed.
-    #[error(transparent)]
     Exchange(DiscoveryDnsExchangeError),
 }
+
+impl fmt::Display for DiscoveryDnsProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDomain(_, name) => {
+                write!(f, "DNS probe domain `{name}` is not a valid name")
+            }
+            Self::QueryTooLarge(_) => write!(
+                f,
+                "DNS probe query did not fit in the {DNS_QUERY_BUF_SIZE}-byte buffer"
+            ),
+            Self::NoAnswer(_) => f.write_str("DNS resolver did not answer"),
+            Self::Exchange(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for DiscoveryDnsProbeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidDomain(err, _) => Some(err),
+            Self::QueryTooLarge(err) => Some(err),
+            Self::NoAnswer(err) => Some(err),
+            Self::Exchange(err) => err.source(),
+        }
+    }
+}
+
+/// Why a DNS query could not be built.
+pub(crate) enum DnsQueryError {
+    /// The name is not a valid DNS name.
+    Name(NameParseError),
+    /// The query did not fit in [`DNS_QUERY_BUF_SIZE`].
+    TooLarge(MessageBuildError),
+}
+
+/// The DNS lookups of one coroutine, sharing one connection to a
+/// `tcp://` resolver.
+///
+/// The connection opens at the first lookup and stays open for the
+/// next: the coroutine owning it closes it with [`Self::close`] once it
+/// is done, whatever its outcome.
+pub(crate) struct DiscoveryDns<'a> {
+    resolver: &'a Url,
+    handle: Option<Handle>,
+    id: u16,
+}
+
+impl<'a> DiscoveryDns<'a> {
+    /// Lookups against `resolver`, a `tcp://host:port` resolver or an
+    /// RFC 8484 `https://…/dns-query` one, no connection open yet.
+    pub(crate) fn new(resolver: &'a Url) -> Self {
+        Self {
+            resolver,
+            handle: None,
+            id: 0,
+        }
+    }
+
+    /// Builds the next query, asking `qtype` about `name`: over TCP, an
+    /// id the lookups of this coroutine have not used yet, so that an
+    /// answer to an earlier question never answers it; over HTTPS, id 0
+    /// (RFC 8484 §4.1).
+    ///
+    /// The ids count from 1: they only tell the questions of one
+    /// connection apart, and a resolver reached over TCP is no off-path
+    /// spoofer to guess them, so they need no randomness.
+    pub(crate) fn query(&mut self, name: &str, qtype: QType) -> Result<Vec<u8>, DnsQueryError> {
+        let id = match self.resolver.scheme() {
+            "http" | "https" => 0,
+            _ => {
+                self.id = self.id.wrapping_add(1);
+                self.id
+            }
+        };
+
+        dns_query(name, qtype, id)
+    }
+
+    /// Carries the bare DNS query `message` (no TCP length prefix) to
+    /// the resolver and back: the bare response message, or its
+    /// response code when it is neither `NOERROR` nor `NXDOMAIN`. A
+    /// response not answering `message` fails as
+    /// [`DiscoveryDnsExchangeError::Unmatched`] and closes the
+    /// connection.
+    pub(crate) async fn exchange<V: DiscoveryDnsIo>(
+        &mut self,
+        io: Io<V>,
+        message: Vec<u8>,
+    ) -> Result<Vec<u8>, DiscoveryDnsExchangeError> {
+        let response = match self.resolver.scheme() {
+            "http" | "https" => self.https(io, &message).await?,
+            "tcp" => self.tcp(io, &message).await?,
+            _ => return Err(DiscoveryDnsExchangeError::InvalidResolver),
+        };
+
+        if !dns_answers(&message, &response) {
+            debug!("DNS response answers another question, drop the connection");
+            self.close(io).await;
+            return Err(DiscoveryDnsExchangeError::Unmatched);
+        }
+
+        answer(response)
+    }
+
+    /// Closes the connection to the resolver, if one is open. A close
+    /// failing leaves nothing to recover: the connection is gone.
+    pub(crate) async fn close<V: DiscoveryDnsIo>(&mut self, io: Io<V>) {
+        if let Some(handle) = self.handle.take() {
+            let _ = io.close(handle).await;
+        }
+    }
+
+    /// One RFC 8484 POST of `message` as `application/dns-message`.
+    async fn https<V: DiscoveryDnsIo>(
+        &mut self,
+        io: Io<V>,
+        message: &[u8],
+    ) -> Result<Vec<u8>, DiscoveryDnsExchangeError> {
+        let request = HttpRequest {
+            method: "POST".into(),
+            url: self.resolver.clone(),
+            headers: Vec::new(),
+            body: message.to_vec(),
+        }
+        .header("Content-Type", "application/dns-message")
+        .header("Accept", "application/dns-message");
+
+        let response = http_send(io, HttpSendParams::new(request))
+            .await
+            .map_err(DiscoveryDnsExchangeError::Http)?;
+
+        if !response.status.is_success() {
+            return Err(DiscoveryDnsExchangeError::HttpStatus(*response.status));
+        }
+
+        Ok(response.body)
+    }
+
+    /// One framed exchange over the kept connection, asked again once
+    /// on a new one when the kept connection was lost. A kept connection
+    /// holding bytes past the last answer, or its end, is closed first:
+    /// those bytes must never answer the next question.
+    async fn tcp<V: DiscoveryDnsIo>(
+        &mut self,
+        io: Io<V>,
+        message: &[u8],
+    ) -> Result<Vec<u8>, DiscoveryDnsExchangeError> {
+        let Some(endpoint) = tcp_endpoint(self.resolver) else {
+            return Err(DiscoveryDnsExchangeError::InvalidResolver);
+        };
+
+        let mut framed = Vec::with_capacity(2 + message.len());
+        framed.extend_from_slice(&(message.len() as u16).to_be_bytes());
+        framed.extend_from_slice(message);
+
+        if let Some(handle) = self.handle {
+            let stale = io.peek(handle, |view| !view.data().is_empty() || view.eof());
+
+            if stale.await {
+                debug!("bytes past the last DNS answer, open a new connection");
+                self.close(io).await;
+            }
+        }
+
+        let reused = self.handle.is_some();
+        let err = match self.tcp_once(io, &endpoint, &framed).await {
+            Ok(response) => return Ok(response),
+            Err(err) => err,
+        };
+
+        self.close(io).await;
+
+        if !dns_ask_again(reused, &err) {
+            return Err(DiscoveryDnsExchangeError::Net(err));
+        }
+
+        debug!("DNS connection lost, ask again on a new one");
+        trace!("{err:?}");
+
+        match self.tcp_once(io, &endpoint, &framed).await {
+            Ok(response) => Ok(response),
+            Err(err) => {
+                self.close(io).await;
+                Err(DiscoveryDnsExchangeError::Net(err))
+            }
+        }
+    }
+
+    /// Writes `framed` on the connection, opening it first when none is
+    /// kept, and reads exactly one framed message back, leaving any byte
+    /// past it unread.
+    async fn tcp_once<V: DiscoveryDnsIo>(
+        &mut self,
+        io: Io<V>,
+        endpoint: &NetEndpoint,
+        framed: &[u8],
+    ) -> Result<Vec<u8>, NetError> {
+        let handle = match self.handle {
+            Some(handle) => handle,
+            None => {
+                let handle = io.connect(endpoint.clone(), NetProfile::default()).await?;
+                self.handle = Some(handle);
+                handle
+            }
+        };
+
+        io.write(handle, &[framed]).await?;
+
+        let len = io
+            .read_until(handle, |mut view| {
+                let data = view.data();
+
+                if data.len() < 2 {
+                    return None;
+                }
+
+                let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                view.consume(2);
+                Some(len)
+            })
+            .await?;
+
+        io.read_until(handle, |mut view| {
+            let data = view.data();
+
+            if data.len() < len {
+                return None;
+            }
+
+            let body = data[..len].to_vec();
+            view.consume(len);
+            Some(body)
+        })
+        .await
+    }
+}
+
+/// Owned DNS TXT answer record returned by [`discovery_dns_txt_lookup`].
+pub type TxtRecord = Record<RevNameBuf, Box<Txt>>;
 
 /// The RFC 1035 §4.1.1 response code of a DNS answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -467,93 +456,291 @@ impl DiscoveryDnsRcode {
     }
 }
 
-/// I/O-free coroutine asking the resolver one SOA question about
-/// `domain`, only to learn whether it answers: completes with the
-/// answer's response code, whatever the records.
-#[derive(Debug)]
-pub struct DiscoveryDnsProbe {
-    domain: String,
-    resolver: Url,
-    exchange: Option<DiscoveryDnsExchange>,
-}
+/// Turns a CLI `--server` value into a resolver URL: values carrying
+/// a scheme pass through (e.g. an RFC 8484 `https://…/dns-query`
+/// resolver), bare `host:port` values become `tcp://host:port`.
+#[cfg(feature = "cli")]
+pub(crate) fn resolver_url(server: &str) -> Result<Url, ParseError> {
+    use alloc::format;
 
-impl DiscoveryDnsProbe {
-    /// Returns a probe of `domain` against `resolver` (a
-    /// `tcp://host:port` resolver or an RFC 8484 one).
-    pub fn new(domain: impl ToString, resolver: Url) -> Self {
-        Self {
-            domain: domain.to_string(),
-            resolver,
-            exchange: None,
-        }
-    }
-
-    fn query(&self) -> Result<Vec<u8>, DiscoveryDnsProbeError> {
-        let qname = absolute_name(&self.domain)
-            .parse::<RevNameBuf>()
-            .map_err(|err| DiscoveryDnsProbeError::InvalidDomain(err, self.domain.clone()))?;
-
-        let mut buf = vec![0u8; DNS_QUERY_BUF_SIZE];
-        let mut compressor = NameCompressor::default();
-        let mut builder = MessageBuilder::new(
-            &mut buf,
-            &mut compressor,
-            U16::new(1),
-            *HeaderFlags::default().set_rd(true),
-        );
-
-        let q = Question {
-            qname,
-            qtype: QType::SOA,
-            qclass: QClass::IN,
-        };
-
-        builder
-            .push_question(&q)
-            .map_err(DiscoveryDnsProbeError::QueryTooLarge)?;
-
-        Ok(builder.finish().as_bytes().to_vec())
+    if server.contains("://") {
+        server.parse()
+    } else {
+        format!("tcp://{server}").parse()
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryDnsProbe {
-    type Yield = DiscoveryYield;
-    type Return = Result<DiscoveryDnsRcode, DiscoveryDnsProbeError>;
+/// Makes a DNS query name absolute so the `domain` crate accepts it.
+///
+/// The query builders take bare names (`_imap._tcp.example.com`,
+/// `_ua-auto-config.example.com`), but `RevNameBuf`'s parser rejects
+/// relative names (`NameParseError::Relative`, "did not end with
+/// `.`"), so a root dot is appended when it is missing. It rejects
+/// non-ASCII labels too, so an internationalized name is turned into
+/// its A-label form.
+pub(crate) fn absolute_name(name: &str) -> String {
+    let mut name = name.to_string();
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        let mut exchange = match self.exchange.take() {
-            Some(exchange) => exchange,
-            None => match self.query() {
-                Ok(message) => DiscoveryDnsExchange::new(message, self.resolver.clone()),
-                Err(err) => return DiscoveryCoroutineState::Complete(Err(err)),
-            },
+    if !name.is_ascii()
+        && let Ok(Host::Domain(ascii)) = Host::parse(&name)
+    {
+        name = ascii;
+    }
+
+    if !name.ends_with('.') {
+        name.push('.');
+    }
+
+    name
+}
+
+/// Builds the bare query (no TCP length prefix) of id `id` asking
+/// `qtype` about `name`, recursion desired.
+pub(crate) fn dns_query(name: &str, qtype: QType, id: u16) -> Result<Vec<u8>, DnsQueryError> {
+    let qname = absolute_name(name)
+        .parse::<RevNameBuf>()
+        .map_err(DnsQueryError::Name)?;
+
+    let mut buf = vec![0u8; DNS_QUERY_BUF_SIZE];
+    let mut compressor = NameCompressor::default();
+    let mut builder = MessageBuilder::new(
+        &mut buf,
+        &mut compressor,
+        U16::new(id),
+        *HeaderFlags::default().set_rd(true),
+    );
+
+    let question = Question {
+        qname,
+        qtype,
+        qclass: QClass::IN,
+    };
+
+    builder
+        .push_question(&question)
+        .map_err(DnsQueryError::TooLarge)?;
+
+    Ok(builder.finish().as_bytes().to_vec())
+}
+
+/// Whether a query whose exchange failed with `err` is asked again on a
+/// new connection: only when the connection was a kept one, which the
+/// resolver may have closed since, and the failure is no deadline passed
+/// or interruption, which a new connection would meet as well.
+fn dns_ask_again(reused: bool, err: &NetError) -> bool {
+    reused && !matches!(err, NetError::TimedOut | NetError::Interrupted)
+}
+
+/// The endpoint of a `tcp://host:port` resolver: its host, an IPv6
+/// address without its brackets, and its port, which the scheme has no
+/// default for.
+fn tcp_endpoint(resolver: &Url) -> Option<NetEndpoint> {
+    let host = match resolver.host()? {
+        Host::Domain(domain) => domain.to_string(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+    };
+
+    let port = resolver.port()?;
+
+    Some(NetEndpoint::Tcp { host, port })
+}
+
+/// The response `message`, or its response code when it is a failure
+/// (the low nibble of the fourth header byte, RFC 1035 §4.1.1).
+fn answer(message: Vec<u8>) -> Result<Vec<u8>, DiscoveryDnsExchangeError> {
+    match message.get(3).map(|flags| DiscoveryDnsRcode(flags & 0x0F)) {
+        Some(rcode) if !rcode.is_answer() => Err(DiscoveryDnsExchangeError::Rcode(rcode)),
+        _ => Ok(message),
+    }
+}
+
+/// Whether `response` answers the bare query `query` (RFC 1035 §4.1.1,
+/// §7.3): the same id, the QR bit set, and the one question of `query`
+/// echoed, its name compared without regard to case.
+///
+/// A failure response may leave the question section out (some servers
+/// do on `FORMERR` or `NOTIMP`): its response code is then the answer,
+/// and no record of it is read.
+fn dns_answers(query: &[u8], response: &[u8]) -> bool {
+    if query.len() < 12 || response.len() < 12 {
+        return false;
+    }
+
+    if response[..2] != query[..2] || response[2] & 0x80 == 0 {
+        return false;
+    }
+
+    let question = &query[12..];
+    let Some(name_len) = question.len().checked_sub(4) else {
+        return false;
+    };
+
+    match u16::from_be_bytes([response[4], response[5]]) {
+        0 => !DiscoveryDnsRcode(response[3] & 0x0F).is_answer(),
+        1 => match response.get(12..12 + question.len()) {
+            Some(echoed) => {
+                let (name, rest) = question.split_at(name_len);
+                echoed[..name_len].eq_ignore_ascii_case(name) && echoed[name_len..] == *rest
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// A DNS name as the lookups compare them: in its A-label form,
+/// lowercased, without its trailing dot.
+pub(crate) fn dns_name(name: &str) -> String {
+    absolute_name(name)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// The names whose answer records answer a question about `qname` in
+/// `response`: `qname` itself, then each target of the CNAME chain the
+/// answer section carries from it (RFC 1034 §3.6.2), each as
+/// [`dns_name`] gives it. Bounded by the CNAME count, so a loop ends.
+pub(crate) fn dns_answer_owners(response: &[u8], qname: &str) -> Vec<String> {
+    let mut owners = vec![dns_name(qname)];
+
+    let Ok(parser) = MessageParser::new(response) else {
+        return owners;
+    };
+
+    let mut aliases: Vec<(String, String)> = Vec::new();
+
+    for item in parser {
+        let Ok(MessageItem::Answer(record)) = item else {
+            continue;
         };
 
-        match exchange.resume(arg) {
-            DiscoveryCoroutineState::Yielded(y) => {
-                self.exchange = Some(exchange);
-                DiscoveryCoroutineState::Yielded(y)
-            }
-            DiscoveryCoroutineState::Complete(Err(DiscoveryDnsExchangeError::Eof)) => {
-                DiscoveryCoroutineState::Complete(Err(DiscoveryDnsProbeError::Eof))
-            }
-            DiscoveryCoroutineState::Complete(Err(DiscoveryDnsExchangeError::Rcode(rcode))) => {
-                DiscoveryCoroutineState::Complete(Ok(rcode))
-            }
-            DiscoveryCoroutineState::Complete(Err(err)) => {
-                DiscoveryCoroutineState::Complete(Err(DiscoveryDnsProbeError::Exchange(err)))
-            }
-            // NOTE: the response code is the low nibble of the fourth
-            // header byte (RFC 1035 §4.1.1).
-            DiscoveryCoroutineState::Complete(Ok(response)) if response.len() < 12 => {
-                DiscoveryCoroutineState::Complete(Err(DiscoveryDnsProbeError::InvalidResponse(
-                    response.len(),
-                )))
-            }
-            DiscoveryCoroutineState::Complete(Ok(response)) => {
-                DiscoveryCoroutineState::Complete(Ok(DiscoveryDnsRcode(response[3] & 0x0F)))
-            }
+        let RecordData::CName(cname) = record.rdata else {
+            continue;
+        };
+
+        aliases.push((
+            dns_name(&record.rname.to_name().to_string()),
+            dns_name(&cname.name.to_string()),
+        ));
+    }
+
+    for _ in 0..aliases.len() {
+        let current = &owners[owners.len() - 1];
+
+        let Some((_, target)) = aliases.iter().find(|(owner, _)| owner == current) else {
+            break;
+        };
+
+        if owners.contains(target) {
+            break;
         }
+
+        owners.push(target.clone());
+    }
+
+    owners
+}
+
+/// Exchanges one DNS TXT question about `domain` with `resolver`, a
+/// `tcp://host:port` DNS-over-TCP resolver or an RFC 8484
+/// `https://…/dns-query` one, and returns the TXT answer records.
+pub async fn discovery_dns_txt_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<Vec<TxtRecord>, DiscoveryDnsTxtError> {
+    let mut dns = DiscoveryDns::new(resolver);
+    let records = txt_lookup(io, &mut dns, domain).await;
+    dns.close(io).await;
+    records
+}
+
+/// [`discovery_dns_txt_lookup`] over the connection of `dns`.
+pub(crate) async fn txt_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    dns: &mut DiscoveryDns<'_>,
+    domain: &str,
+) -> Result<Vec<TxtRecord>, DiscoveryDnsTxtError> {
+    let query = match dns.query(domain, QType::TXT) {
+        Ok(query) => query,
+        Err(DnsQueryError::Name(err)) => {
+            return Err(DiscoveryDnsTxtError::InvalidDomain(err, domain.to_string()));
+        }
+        Err(DnsQueryError::TooLarge(err)) => return Err(DiscoveryDnsTxtError::QueryTooLarge(err)),
+    };
+
+    let response = match dns.exchange(io, query).await {
+        Ok(response) => response,
+        Err(DiscoveryDnsExchangeError::Net(NetError::Eof)) => {
+            return Err(DiscoveryDnsTxtError::Eof);
+        }
+        Err(err) => return Err(DiscoveryDnsTxtError::Exchange(err)),
+    };
+
+    let parser = MessageParser::new(&response)
+        .map_err(|err| DiscoveryDnsTxtError::InvalidResponse(err.to_string()))?;
+
+    let owners = dns_answer_owners(&response, domain);
+    let mut records: Vec<TxtRecord> = Vec::new();
+
+    for item in parser {
+        let Ok(MessageItem::Answer(record)) = item else {
+            continue;
+        };
+
+        let RecordData::Txt(txt) = record.rdata else {
+            continue;
+        };
+
+        if !owners.contains(&dns_name(&record.rname.to_name().to_string())) {
+            trace!("TXT record of another name, skip");
+            continue;
+        }
+
+        records.push(Record {
+            rname: record.rname,
+            rtype: record.rtype,
+            rclass: record.rclass,
+            ttl: record.ttl,
+            rdata: txt.unsized_copy_into(),
+        });
+    }
+
+    Ok(records)
+}
+
+/// Asks `resolver` one SOA question about `domain`, only to learn
+/// whether it answers: the answer's response code, whatever the
+/// records.
+pub async fn discovery_dns_probe<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<DiscoveryDnsRcode, DiscoveryDnsProbeError> {
+    let mut dns = DiscoveryDns::new(resolver);
+
+    let query = match dns.query(domain, QType::SOA) {
+        Ok(query) => query,
+        Err(DnsQueryError::Name(err)) => {
+            return Err(DiscoveryDnsProbeError::InvalidDomain(
+                err,
+                domain.to_string(),
+            ));
+        }
+        Err(DnsQueryError::TooLarge(err)) => {
+            return Err(DiscoveryDnsProbeError::QueryTooLarge(err));
+        }
+    };
+
+    let response = dns.exchange(io, query).await;
+    dns.close(io).await;
+
+    match response {
+        Err(DiscoveryDnsExchangeError::Net(err)) => Err(DiscoveryDnsProbeError::NoAnswer(err)),
+        Err(DiscoveryDnsExchangeError::Rcode(rcode)) => Ok(rcode),
+        Err(err) => Err(DiscoveryDnsProbeError::Exchange(err)),
+        Ok(response) => Ok(DiscoveryDnsRcode(response[3] & 0x0F)),
     }
 }
 
@@ -562,6 +749,7 @@ impl DiscoveryCoroutine for DiscoveryDnsProbe {
 /// Returns `None` when no nameserver can be determined; callers fall
 /// back to a default resolver.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn system_resolver() -> Option<Url> {
     use alloc::format;
 
@@ -607,97 +795,19 @@ fn system_nameserver() -> Option<IpAddr> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
+    use alloc::vec::Vec;
 
-    use crate::shared::dns::*;
+    use domain::new::base::QType;
+    use io_net::{NetError, connect::NetEndpoint};
+    use url::Url;
 
-    fn resume_write(exchange: &mut DiscoveryDnsExchange) -> Vec<u8> {
-        match exchange.resume(None) {
-            DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { bytes, .. }) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn tcp_resolver_frames_with_length_prefix() {
-        let resolver = "tcp://1.1.1.1:53".parse().unwrap();
-        let mut exchange = DiscoveryDnsExchange::new(vec![0xAB; 5], resolver);
-
-        let bytes = resume_write(&mut exchange);
-        assert_eq!(bytes[..2], [0, 5]);
-        assert_eq!(bytes[2..], [0xAB; 5]);
-    }
+    use crate::shared::dns::{
+        DiscoveryDnsExchangeError, absolute_name, answer, dns_answers, dns_ask_again, dns_query,
+        tcp_endpoint,
+    };
 
     #[test]
-    fn tcp_response_prefix_is_stripped() {
-        let resolver = "tcp://1.1.1.1:53".parse().unwrap();
-        let mut exchange = DiscoveryDnsExchange::new(vec![0xAB; 5], resolver);
-
-        resume_write(&mut exchange);
-        let reply = [&[0u8, 3][..], &[1, 2, 3][..]].concat();
-        match exchange.resume(Some(&reply)) {
-            DiscoveryCoroutineState::Complete(Ok(body)) => assert_eq!(body, vec![1, 2, 3]),
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn https_resolver_posts_rfc8484_message() {
-        let resolver = "https://cloudflare-dns.com/dns-query".parse().unwrap();
-        let mut exchange = DiscoveryDnsExchange::new(vec![0xAB; 5], resolver);
-
-        let bytes = resume_write(&mut exchange);
-        let request = String::from_utf8_lossy(&bytes);
-        assert!(
-            request.starts_with("POST /dns-query HTTP/1.1\r\n"),
-            "{request}"
-        );
-        assert!(
-            request.contains("Content-Type: application/dns-message"),
-            "{request}"
-        );
-        assert!(request.contains("content-length: 5"), "{request}");
-    }
-
-    #[test]
-    fn probe_reads_the_response_code() {
-        let resolver: Url = "tcp://1.1.1.1:53".parse().unwrap();
-        let answer = |rcode: u8| {
-            let mut probe = DiscoveryDnsProbe::new("example.org", resolver.clone());
-            match probe.resume(None) {
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { bytes, .. }) => {
-                    assert_eq!(bytes[2 + 13..2 + 13 + 7], *b"example", "qname");
-                }
-                state => panic!("expected WantsWrite, got {state:?}"),
-            }
-            assert!(matches!(
-                probe.resume(None),
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { .. })
-            ));
-            let header = [0u8, 1, 0x81, 0x80 | rcode, 0, 1, 0, 0, 0, 0, 0, 0];
-            let reply = [&[0u8, 12][..], &header[..]].concat();
-            match probe.resume(Some(&reply)) {
-                DiscoveryCoroutineState::Complete(result) => result,
-                state => panic!("expected Complete, got {state:?}"),
-            }
-        };
-
-        assert!(answer(0).unwrap().is_answer());
-        assert!(answer(3).unwrap().is_answer(), "NXDOMAIN is an answer");
-        assert_eq!(answer(2).unwrap().name(), "SERVFAIL");
-        assert!(!answer(5).unwrap().is_answer());
-
-        let mut probe = DiscoveryDnsProbe::new("example.org", resolver);
-        probe.resume(None);
-        probe.resume(None);
-        assert!(matches!(
-            probe.resume(Some(&[])),
-            DiscoveryCoroutineState::Complete(Err(DiscoveryDnsProbeError::Eof))
-        ));
-    }
-
-    #[test]
-    fn an_internationalized_name_is_asked_in_its_a_label_form() {
+    fn an_internationalized_name_is_made_absolute_in_its_a_label_form() {
         assert_eq!(
             absolute_name("_imaps._tcp.b\u{fc}cher.example"),
             "_imaps._tcp.xn--bcher-kva.example."
@@ -706,43 +816,91 @@ mod tests {
             absolute_name("_imaps._tcp.example.org"),
             "_imaps._tcp.example.org."
         );
+    }
 
-        let resolver: Url = "tcp://1.1.1.1:53".parse().unwrap();
-        let mut probe = DiscoveryDnsProbe::new("b\u{fc}cher.example", resolver);
-        match probe.resume(None) {
-            DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { bytes, .. }) => {
-                assert_eq!(bytes[2 + 13..2 + 13 + 13], *b"xn--bcher-kva", "qname");
-            }
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
+    /// A resolver given as an IPv6 address is connected to without the
+    /// brackets of its URL.
+    #[test]
+    fn an_ipv6_resolver_connects_without_brackets() {
+        let resolver: Url = "tcp://[2606:4700:4700::1111]:53".parse().unwrap();
+
+        let Some(NetEndpoint::Tcp { host, port }) = tcp_endpoint(&resolver) else {
+            panic!("expected a TCP endpoint");
+        };
+        assert_eq!(host, "2606:4700:4700::1111");
+        assert_eq!(port, 53);
     }
 
     #[test]
-    fn a_failure_response_code_is_an_error_not_an_empty_answer() {
-        let resolver: Url = "tcp://1.1.1.1:53".parse().unwrap();
-        let answer = |rcode: u8| {
-            let mut txt = DiscoveryDnsTxt::new("example.org", resolver.clone());
-            txt.resume(None);
-            txt.resume(None);
-            let header = [0u8, 1, 0x81, 0x80 | rcode, 0, 1, 0, 0, 0, 0, 0, 0];
-            let reply = [&[0u8, 12][..], &header[..]].concat();
-            match txt.resume(Some(&reply)) {
-                DiscoveryCoroutineState::Complete(result) => result,
-                state => panic!("expected Complete, got {state:?}"),
-            }
-        };
+    fn a_response_not_echoing_the_question_answers_nothing() {
+        let question = dns_query("example.org", QType::TXT, 1)
+            .ok()
+            .expect("a query");
+        assert!(dns_answers(&question, &stamp(&question, &header(0))));
 
-        assert!(answer(0).unwrap().is_empty());
-        assert!(answer(3).unwrap().is_empty(), "NXDOMAIN is an answer");
+        let mut no_qr = stamp(&question, &header(0));
+        no_qr[2] &= 0x7F;
+        assert!(!dns_answers(&question, &no_qr), "QR bit unset");
 
-        let err = answer(2).unwrap_err();
+        let other = dns_query("example.net", QType::TXT, 1)
+            .ok()
+            .expect("a query");
+        let other = stamp(&other, &header(0));
+        assert!(!dns_answers(&question, &other), "another question");
+
+        let mut other_type = stamp(&question, &header(0));
+        let qtype = other_type.len() - 3;
+        other_type[qtype] = 1;
+        assert!(!dns_answers(&question, &other_type), "another type");
+
+        assert!(!dns_answers(&question, &header(0)), "no question");
+        assert!(!dns_answers(&question, &[0, 1, 0x81]), "no header");
+
+        let mut shouting = stamp(&question, &header(0));
+        shouting[13..20].copy_from_slice(b"EXAMPLE");
         assert!(
-            matches!(
-                err,
-                DiscoveryDnsTxtError::Exchange(DiscoveryDnsExchangeError::Rcode(rcode))
-                    if rcode.name() == "SERVFAIL"
-            ),
-            "{err:?}"
+            dns_answers(&question, &shouting),
+            "names compare without case"
         );
+
+        assert!(
+            dns_answers(&question, &header(2)),
+            "a failure may leave its question out"
+        );
+        let failed = answer(header(2));
+        assert!(
+            matches!(failed, Err(DiscoveryDnsExchangeError::Rcode(_))),
+            "{failed:?}"
+        );
+    }
+
+    /// A query is asked again on a new connection only when the one it
+    /// failed on was kept, and the failure was neither a deadline passed
+    /// nor an interruption.
+    #[test]
+    fn only_a_kept_connection_lost_is_asked_again() {
+        assert!(!dns_ask_again(false, &NetError::TimedOut));
+        assert!(!dns_ask_again(false, &NetError::Eof));
+        assert!(dns_ask_again(true, &NetError::Eof));
+        assert!(!dns_ask_again(true, &NetError::TimedOut));
+        assert!(!dns_ask_again(true, &NetError::Interrupted));
+    }
+
+    /// A response header of `rcode` with id 1, the QR and RA bits set and
+    /// no section.
+    fn header(rcode: u8) -> Vec<u8> {
+        vec![0, 1, 0x81, 0x80 | rcode, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    /// The bare `message` (a header and its records) as the answer to
+    /// `query`: its id, one question, the question of `query`.
+    fn stamp(query: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut stamped = query[..2].to_vec();
+        stamped.extend_from_slice(&message[2..4]);
+        stamped.extend_from_slice(&[0, 1]);
+        stamped.extend_from_slice(&message[6..12]);
+        stamped.extend_from_slice(&query[12..]);
+        stamped.extend_from_slice(&message[12..]);
+        stamped
     }
 }

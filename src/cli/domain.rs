@@ -1,3 +1,5 @@
+//! # Domain commands
+//!
 //! Domain-organised discovery commands: `email`, `calendar`,
 //! `contact`. Each groups the mechanisms relevant to its PIM domain
 //! and presents their raw, per-mechanism output (no merging).
@@ -6,15 +8,14 @@ use std::{string::String, vec::Vec};
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
+use io_net_std::tls::Tls;
 use pimalaya_cli::printer::Printer;
-use pimalaya_stream::tls::Tls;
 
 use crate::{
-    cli::common::{CALENDAR, CONTACT, ConfigsOutput, EMAIL, FILE, ServerArg, only},
-    compose::{
-        client::DiscoveryComposeClientStd,
-        config::{DiscoveryService, DiscoveryServiceConfig},
+    cli::common::{
+        CALENDAR, CONTACT, ConfigsOutput, DiscoveryCliCompose, EMAIL, FILE, ServerArg, only,
     },
+    compose::config::{DiscoveryService, DiscoveryServiceConfig},
     rfc6764::service::DiscoveryDavService,
 };
 
@@ -38,63 +39,6 @@ pub enum EmailCommand {
     Pacc(EmailArgs),
     /// RFC 8620 JMAP session resolution.
     Jmap(EmailArgs),
-}
-
-/// Discover file-storage services (WebDAV) for a domain.
-#[derive(Debug, Subcommand)]
-pub enum FileCommand {
-    /// First mechanism, in priority order, that yields a file config.
-    First(DomainArgs),
-    /// PACC configuration document.
-    Pacc(DomainArgs),
-}
-
-/// Discover calendar services (CalDAV, JMAP, Google Calendar, Microsoft
-/// Graph) for a domain.
-#[derive(Debug, Subcommand)]
-pub enum CalendarCommand {
-    /// First mechanism, in priority order, that yields a calendar config.
-    First(DomainArgs),
-    /// RFC 6764 CalDAV resolution.
-    Dav(DomainArgs),
-    /// PACC configuration document.
-    Pacc(DomainArgs),
-    /// RFC 8620 JMAP session resolution.
-    Jmap(DomainArgs),
-}
-
-/// Discover contact services (CardDAV, JMAP, Google People, Microsoft
-/// Graph) for a domain.
-#[derive(Debug, Subcommand)]
-pub enum ContactCommand {
-    /// First mechanism, in priority order, that yields a contact config.
-    First(DomainArgs),
-    /// RFC 6764 CardDAV resolution.
-    Dav(DomainArgs),
-    /// PACC configuration document.
-    Pacc(DomainArgs),
-    /// RFC 8620 JMAP session resolution.
-    Jmap(DomainArgs),
-}
-
-/// An email address plus the shared DNS resolver flag.
-#[derive(Debug, Args)]
-pub struct EmailArgs {
-    /// Email address to discover configs for.
-    pub email: String,
-    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
-    #[command(flatten)]
-    pub server: ServerArg,
-}
-
-/// A bare domain plus the shared DNS resolver flag.
-#[derive(Debug, Args)]
-pub struct DomainArgs {
-    /// Domain to discover configs for.
-    pub domain: String,
-    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
-    #[command(flatten)]
-    pub server: ServerArg,
 }
 
 impl EmailCommand {
@@ -135,6 +79,15 @@ impl EmailCommand {
     }
 }
 
+/// Discover file-storage services (WebDAV) for a domain.
+#[derive(Debug, Subcommand)]
+pub enum FileCommand {
+    /// First mechanism, in priority order, that yields a file config.
+    First(DomainArgs),
+    /// PACC configuration document.
+    Pacc(DomainArgs),
+}
+
 impl FileCommand {
     /// Runs the selected subcommand and prints the resulting configs.
     pub fn execute(self, printer: &mut impl Printer, tls: &Tls) -> Result<()> {
@@ -149,6 +102,20 @@ impl FileCommand {
 
         printer.out(ConfigsOutput(configs))
     }
+}
+
+/// Discover calendar services (CalDAV, JMAP, Google Calendar, Microsoft
+/// Graph) for a domain.
+#[derive(Debug, Subcommand)]
+pub enum CalendarCommand {
+    /// First mechanism, in priority order, that yields a calendar config.
+    First(DomainArgs),
+    /// RFC 6764 CalDAV resolution.
+    Dav(DomainArgs),
+    /// PACC configuration document.
+    Pacc(DomainArgs),
+    /// RFC 8620 JMAP session resolution.
+    Jmap(DomainArgs),
 }
 
 impl CalendarCommand {
@@ -180,6 +147,20 @@ impl CalendarCommand {
     }
 }
 
+/// Discover contact services (CardDAV, JMAP, Google People, Microsoft
+/// Graph) for a domain.
+#[derive(Debug, Subcommand)]
+pub enum ContactCommand {
+    /// First mechanism, in priority order, that yields a contact config.
+    First(DomainArgs),
+    /// RFC 6764 CardDAV resolution.
+    Dav(DomainArgs),
+    /// PACC configuration document.
+    Pacc(DomainArgs),
+    /// RFC 8620 JMAP session resolution.
+    Jmap(DomainArgs),
+}
+
 impl ContactCommand {
     /// Runs the selected subcommand and prints the resulting configs.
     pub fn execute(self, printer: &mut impl Printer, tls: &Tls) -> Result<()> {
@@ -209,10 +190,30 @@ impl ContactCommand {
     }
 }
 
+/// An email address plus the shared DNS resolver flag.
+#[derive(Debug, Args)]
+pub struct EmailArgs {
+    /// Email address to discover configs for.
+    pub email: String,
+    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
+    #[command(flatten)]
+    pub server: ServerArg,
+}
+
+/// A bare domain plus the shared DNS resolver flag.
+#[derive(Debug, Args)]
+pub struct DomainArgs {
+    /// Domain to discover configs for.
+    pub domain: String,
+    /// DNS resolver URL or `host:port` pair (defaults to `1.1.1.1:53`).
+    #[command(flatten)]
+    pub server: ServerArg,
+}
+
 /// Runs the email mechanisms in priority order and returns the first
 /// non-empty result: provider rules, then autoconfig, PACC, SRV and
 /// finally JMAP. Lazy: nothing runs past the first hit.
-fn first_email(client: &DiscoveryComposeClientStd, email: &str) -> Vec<DiscoveryServiceConfig> {
+fn first_email(client: &DiscoveryCliCompose, email: &str) -> Vec<DiscoveryServiceConfig> {
     let mut configs = only(client.provider(email), EMAIL);
 
     if configs.is_empty() {
@@ -234,7 +235,7 @@ fn first_email(client: &DiscoveryComposeClientStd, email: &str) -> Vec<Discovery
 /// Runs the DAV-domain mechanisms in priority order and returns the
 /// first non-empty result: the DAV resolve, then PACC, then JMAP.
 fn first_dav(
-    client: &DiscoveryComposeClientStd,
+    client: &DiscoveryCliCompose,
     domain: &str,
     service: DiscoveryDavService,
     services: &[DiscoveryService],

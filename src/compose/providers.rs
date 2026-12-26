@@ -9,13 +9,23 @@
 
 use alloc::{format, string::ToString, vec::Vec};
 
-use psl::Type;
+use psl::{Type, suffix};
 use serde::{Deserialize, Serialize};
 
 use crate::compose::config::{
     DiscoveryAuthMethod, DiscoveryConfigSource, DiscoveryConfigTrust, DiscoveryEndpoint,
     DiscoverySecurity, DiscoveryService, DiscoveryServiceConfig,
 };
+
+const GOOGLE_AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+
+const MICROSOFT_AUTHORIZATION_ENDPOINT: &str =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+const MICROSOFT_TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+const MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT: &str =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode";
+const MICROSOFT_GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
 
 /// A provider covered by a fixed rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,7 +60,7 @@ impl DiscoveryKnownProvider {
             return None;
         }
 
-        let suffix = psl::suffix(rest.as_bytes())?;
+        let suffix = suffix(rest.as_bytes())?;
         let registry = suffix.typ() == Some(Type::Icann) && suffix.as_bytes() == rest.as_bytes();
 
         registry.then_some(Self::Microsoft)
@@ -284,16 +294,6 @@ fn microsoft_configs(email: &str, trust: DiscoveryConfigTrust) -> Vec<DiscoveryS
         graph(DiscoveryService::MsgraphContacts, "Contacts.ReadWrite"),
     ]
 }
-
-const GOOGLE_AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-
-const MICROSOFT_AUTHORIZATION_ENDPOINT: &str =
-    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
-const MICROSOFT_TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
-const MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT: &str =
-    "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode";
-const MICROSOFT_GRAPH_URL: &str = "https://graph.microsoft.com/v1.0/";
 
 #[cfg(test)]
 mod tests {

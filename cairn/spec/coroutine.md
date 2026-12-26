@@ -6,24 +6,86 @@ status: current
 
 # Coroutine contract
 
-Every mechanism is an I/O-free coroutine that drives its protocol as a state machine, emitting read and write requests the caller services against a real stream. The shared module holds the DNS and HTTP plumbing the mechanisms have in common.
+Every mechanism is an I/O-free coroutine, an io-free `async fn` asking typed requests of its host: io-net's network requests for DNS over TCP, io-http's `HttpSend` and `HttpRedirectDecide` for HTTP. The shared module holds the DNS and HTTP plumbing the mechanisms have in common; the client module holds the commands an application calls on its catalogue.
 
 ### Requirement: I/O-free state machines
-Each mechanism SHALL implement `DiscoveryCoroutine`, resumed with the bytes read from a stream and yielding `DiscoveryYield::WantsRead` / `DiscoveryYield::WantsWrite` until it returns its result. The coroutine SHALL perform no I/O itself: it only parses input and produces the next request.
-
-### Requirement: Yields carry their endpoint
-Every `WantsRead` / `WantsWrite` SHALL carry the URL of the endpoint it targets (the DNS resolver, or an HTTPS host), so the runtime routes the bytes to the correct stream when several are multiplexed.
+Each mechanism SHALL be an `async fn` taking an io-free `Io` token first, bounded by the requests it asks, never by a concrete vocabulary: a DNS lookup io-net's network requests (connect, read, write, close) and io-http's `HttpSend` (`DiscoveryDnsIo`), an HTTP probe `HttpSend` and `HttpRedirectDecide` (`DiscoveryHttpIo`). The `Discovery` vocabulary SHALL hold them all. The coroutine SHALL perform no I/O itself, asking its connections and exchanges with the default network profile and its reads with no deadline.
 
 ### Requirement: Shared DNS transport
-DNS-backed mechanisms SHALL share one transport that speaks DNS-over-TCP (length-prefixed framing) or RFC 8484 DNS-over-HTTPS, picked from the resolver URL scheme. Query names are made absolute (trailing dot) and an internationalized name is turned into its A-label form before parsing, since the `domain` parser rejects relative names and non-ASCII labels. A response whose code is neither `NOERROR` nor `NXDOMAIN` SHALL fail the lookup with that code instead of reading as an empty answer; the resolver probe alone returns it as its result.
-
-### Requirement: Std clients over a stream pool
-The client layer SHALL drive each coroutine end-to-end through a `DiscoveryStreamPool` that opens and reuses one stream per endpoint URL, with pluggable per-scheme factories (`tcp` for DNS, `https` for HTTP mechanisms). SRV discovery never opens HTTPS, so its client needs only the `tcp` factory. The `tcp` factory SHALL bound each connect, read and write by a timeout, ten seconds unless the caller registers another.
+DNS-backed mechanisms SHALL share one transport, picked from the resolver URL scheme: DNS over TCP for `tcp://host:port`, its RFC 1035 length prefix written with the query and the answer read to exactly that length, any byte past it left unread; RFC 8484 DNS over HTTPS for `http` and `https`, one POST asked as `HttpSend`, any non-2xx status (a redirect included) failing the lookup. A resolver URL of another scheme, or a `tcp` one without a port, SHALL fail before any request. Query names are made absolute (trailing dot) and an internationalized name is turned into its A-label form before parsing, since the `domain` parser rejects relative names and non-ASCII labels. A response whose code is neither `NOERROR` nor `NXDOMAIN` SHALL fail the lookup with that code instead of reading as an empty answer; the resolver probe alone returns it as its result, and reads a refused, timed-out or closed connection as no answer. A response not answering its question fails the lookup (DNS answers matched to their questions).
 
 ### Requirement: Redirects stay on HTTP and never leave TLS
-The shared redirect walk SHALL follow a redirect to an `https` URL, and to an `http` URL only from an `http` one. A redirect to any other scheme, or from `https` to `http`, SHALL end the walk without a result, as a looping chain does.
+A redirect belonging to the discovery SHALL ask io-http's `HttpRedirectDecide` through `http_redirect_follow`, proposing `FollowWithoutAuth` on the redirect walks (the RFC 6764 well-known probe and context check, the RFC 8620 well-known probe, the scheme probe) whatever the target's origin, and `Stop` on the autoconfig and PACC documents and the RFC 8414 and RFC 9728 metadata, and SHALL follow as the host decides. Whatever the host decides, a probe SHALL follow five redirects at most, and SHALL NOT ask about a redirect to a scheme other than `https` and `http`, nor from `https` to `http`: such a redirect, or one past the bound, SHALL end a walk without a result and fail a document or metadata fetch with its redirect error. A walk's result SHALL carry the URL its chain ended at. Only a 301, 302, 303, 307 or 308 whose `Location` resolves is a redirect.
 
 #### Scenario: A redirect to a raw TCP URL
 - GIVEN a probed server answering `Location: tcp://10.0.0.5:6379/`
 - WHEN the walk reads it
-- THEN no request is written to that URL and the walk ends without a result
+- THEN the host is asked nothing, no request is written to that URL and the walk ends without a result
+
+#### Scenario: A metadata document relocated
+- GIVEN an RFC 8414 metadata URL answering 307 to another `https` URL
+- WHEN the host leaves the decision to io-http's layer
+- THEN `Stop` is proposed and the fetch fails with its redirect error; a host deciding to follow gets the document of the target, still checked against the issuer asked
+
+### Requirement: Discovery commands
+As soon as one mechanism feature is on, without std, the crate SHALL extend io-free's runners with `DiscoveryRun` and `DiscoveryRunAsync`, generated by io-free's `run_traits!` for any runner whose vocabulary answers io-net's network requests (`NetIo`), one command per coroutine of the mechanisms enabled, named `discovery_` then Target_Verb, each taking a `&mut DiscoverySession` first and failing with `DiscoveryClientError`; the async commands SHALL return `Send` futures. The crate SHALL ship no client building its own host. The client error SHALL give the `HttpSendError` an exchange failed with through its source chain (io-http's walk), and nothing for a failure of discovery's own or a request refused before any byte was sent. The client module SHALL be split by concern, with no re-export: `client` holds the traits, the session, `IO` and `DISCOVERY_DNS_READ_TIMEOUT`; `client::error` the client error.
+
+#### Scenario: A command on an application's catalogue
+- GIVEN an application's `App` whose net module serves the network requests
+- WHEN it calls `discovery_mail_srv_lookup` with a session
+- THEN the four lookups run on the catalogue, over one connection to the resolver
+
+### Requirement: The command layer
+A command SHALL run its coroutine inside a layer of its own answering: an exchange through the session's io-http layer (one connection kept per origin across commands, `http/1.1` offered through ALPN), stamped with the session's profile, and refused before any connection as an unsupported scheme when plain `http` in secure-only mode; a redirect by the session's policy, the coroutine's proposal by default; a network request of DNS over TCP forwarded to the catalogue, a connect stamped with the session's DNS profile and a read asking no deadline with the session's DNS read deadline (10 s by default), the bytes moved into a read buffer of the command's own. The connect, the writes and the reads of the exchanges SHALL wait what the catalogue's net module says. A session SHALL keep no lost flag: its HTTP connections are io-http's layer's, which reopens one left out of step, and its DNS-over-TCP connections last one command. Its `Debug` SHALL show the resolver redacted.
+
+#### Scenario: A secure-only session
+- GIVEN a secure-only session
+- WHEN a probe asks an `http://` URL
+- THEN the exchange fails as an unsupported scheme and no connection is opened
+
+#### Scenario: A silent resolver
+- GIVEN a resolver accepting the connection and answering nothing
+- WHEN a lookup runs with a DNS read deadline of 200 ms
+- THEN its read asks 200 ms and the probe fails with no answer, timed out
+
+#### Scenario: A silent HTTP server
+- GIVEN an HTTP server accepting the connection and answering nothing
+- WHEN a probe runs with a DNS read deadline of 30 s
+- THEN its read asks no deadline of its own, the net module's bounding it
+
+#### Scenario: The profiles of one session
+- GIVEN a session whose DNS profile is 1 and whose exchange profile is 2
+- WHEN a lookup and a probe run
+- THEN the resolver's connection opens with profile 1 and the server's with profile 2
+
+#### Scenario: A redirect followed by the session's policy
+- GIVEN an autoconfig document redirected to another origin
+- WHEN the session's policy is the default, then follows
+- THEN the fetch fails with its redirect error, then returns the document of the target
+
+### Requirement: DNS connections per coroutine
+A coroutine making several DNS lookups against a `tcp://` resolver SHALL keep one connection for all of them, opened at the first and closed when the coroutine ends, whatever its outcome. A lookup on a kept connection lost before its answer, the read timing out or interrupted apart, SHALL be asked once more on a new connection. A kept connection holding bytes past the last answer, or its end, SHALL be closed before the next question, and a connection whose exchange failed SHALL be closed. A DNS-over-HTTPS lookup rides the host's HTTP connection: a POST lost on a reused connection is not sent again by io-http's layer, which resends safe methods only, and fails the lookup with its network error.
+
+#### Scenario: Bytes past an answer
+- GIVEN a resolver sending a second message after the answer to the first question
+- WHEN the coroutine asks its second question
+- THEN it asks it on a new connection and gets that connection's answer
+
+### Requirement: DNS answers matched to their questions
+Each DNS question over TCP SHALL carry an id no earlier question of its coroutine carried (a counter from 1, no randomness: the ids only tell the questions of one connection apart); an RFC 8484 question SHALL carry id 0 (RFC 8484 §4.1). A response SHALL answer a question only when it carries its id, the QR bit, and its question section (the name compared without regard to case); a failure response leaving its question section out answers with its code. Any other response SHALL fail the lookup and close the connection. The TXT, SRV and MX lookups SHALL read only the answer records owned by the name asked, or by a target of the CNAME chain the answer section carries from it.
+
+#### Scenario: A late answer on a kept connection
+- GIVEN a resolver sending, in place of the answer to the second question, a message answering the first
+- WHEN the coroutine reads it
+- THEN the second lookup fails, the connection is closed, and the message is not read as an answer
+
+### Requirement: URLs printed redacted
+Every URL an error's message or `Debug`, a result's `Debug`, or a log line, prints SHALL go through io-http's `HttpUrlLog`. A config's `Debug` SHALL show its username redacted, and the compose orchestrator SHALL log its result as a count and the hosts of the endpoints.
+
+### Requirement: An error message says its own level once
+Every error SHALL be written by hand, with its own `Display` and `Error`, and no derive crate. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (a DNS response that does not parse, a resolver's response code) MAY print it. A variant wrapping a step's error (every `DiscoveryClientError` variant, the step variants of `DiscoveryDavResolveError` and `DiscoveryJmapResolveError`, the HTTP and DNS variants of the autoconfig, mailconf and PACC errors, the parse variant of the metadata errors) SHALL be transparent: it shows its inner error's message and hands on its inner error's source, so that `http_send_error` still finds the exchange's error.
+
+#### Scenario: A lost SRV lookup
+- GIVEN the `_imap._tcp` lookup failing because the resolver closed the stream
+- WHEN its chain is walked through `source()`
+- THEN it reads "DNS SRV lookup for `_imap._tcp` failed", then "DNS SRV stream reached EOF before a full response", the first not repeating the second

@@ -1,25 +1,35 @@
-//! Runs the autoconfig DNS MX coroutine directly against a plain
-//! `TcpStream` to a DNS resolver: no client wrapper, no
-//! `pimalaya-stream`. The coroutine yields the resolver URL on every
-//! `WantsRead` / `WantsWrite`; in this single-endpoint example we
-//! ignore it and just use the one open stream.
+//! # Autoconfig MX lookup
+//!
+//! Runs the autoconfig DNS MX lookup on an application catalogue:
+//! io-net-std's and io-env-std's blocking modules, the DNS-over-TCP
+//! connection opened direct, whatever proxy the environment names.
 //!
 //! ```sh
-//! DOMAIN=posteo.net DNS=1.1.1.1:53 \
+//! DOMAIN=example.org DNS=1.1.1.1:53 \
 //!   cargo run --example autoconfig-mx --features autoconfig
 //! ```
 
-use std::{
-    env,
-    io::{Read, Write},
-    net::TcpStream,
-};
+use std::{env, sync::Arc};
 
-use io_pim_discovery::{
-    autoconfig::mx::DiscoveryDnsMx,
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-};
+use io_free::app;
+use io_net_std::{proxy::NetProxy, view::NetView};
+use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
 use url::Url;
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
 
 fn main() {
     env_logger::init();
@@ -28,24 +38,14 @@ fn main() {
     let dns = env::var("DNS").unwrap_or_else(|_| String::from("1.1.1.1:53"));
     let resolver = Url::parse(&format!("tcp://{dns}")).expect("DNS must be `host:port`");
 
-    let mut stream = TcpStream::connect(&dns).unwrap();
-    let mut coroutine = DiscoveryDnsMx::new(&domain, resolver);
-    let mut buf = [0u8; 4096];
-    let mut arg: Option<&[u8]> = None;
+    let mut view = NetView::default();
+    for profile in view.profiles.values_mut() {
+        profile.proxy = NetProxy::None;
+    }
 
-    let records = loop {
-        match coroutine.resume(arg.take()) {
-            DiscoveryCoroutineState::Complete(Ok(records)) => break records,
-            DiscoveryCoroutineState::Complete(Err(err)) => panic!("{err}"),
-            DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { bytes, .. }) => {
-                stream.write_all(&bytes).unwrap();
-            }
-            DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { .. }) => {
-                let n = stream.read(&mut buf).unwrap();
-                arg = Some(&buf[..n]);
-            }
-        }
-    };
+    let mut app = App::new(&Config(Arc::new(view)));
+    let mut session = DiscoverySession::new(resolver);
+    let records = app.discovery_mx_lookup(&mut session, &domain).unwrap();
 
     for record in records {
         println!(

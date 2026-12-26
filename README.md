@@ -4,9 +4,9 @@ PIM discovery CLI and client library for Rust
 
 This project is composed of 3 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std state machines containing the whole discovery logic, usable anywhere (`client` feature, plus one feature per mechanism, each implying `client`)
-- Mid-level **clients**, based on coroutines (standard, blocking; `std` feature, `stream` adds the connecting clients, and `rustls-ring`, `rustls-aws` or `native-tls` select their TLS provider, each implying `std`)
-- High-level **CLI**, based on the std clients (`cli` feature)
+- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole discovery logic, run by any host, blocking or async (`client` feature, plus one feature per mechanism, each implying `client`)
+- Mid-level **commands**: `DiscoveryRun` and `DiscoveryRunAsync`, io-free's runners extended with one command per coroutine, called on the application's `app!` catalogue, whose net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one) owns the sockets, the TLS and the proxy; under `std`, the parallel compose orchestrator running them
+- High-level **CLI**, an application running the orchestrator on a catalogue of its own (`cli` feature)
 
 ## Table of contents
 
@@ -24,13 +24,13 @@ This project is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines, usable from any blocking or async runtime.
+- **I/O-free coroutines**: no_std `async fn`s on io-free, usable from any blocking or async runtime.
 - **Email discovery**: IMAP, POP3 and SMTP servers through autoconfig, the ISPDB, DNS SRV and PACC.
 - **Calendar and contacts discovery**: CalDAV and CardDAV context roots through DNS SRV and well-known URIs.
 - **JMAP discovery**: the session URL through DNS SRV and the well-known URI.
 - **Authentication discovery**: a URL's auth schemes and its OAuth 2.0 server metadata.
 - **Unified compose**: every mechanism from one email address, in one ranked list.
-- **CLI**: `pim-discovery`, with TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`).
+- **CLI**: `pim-discovery`, with TLS via Rustls (ring), or another provider enabled on io-net-std.
 
 > [!TIP]
 > io-pim-discovery is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate each mechanism. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-pim-discovery/latest/features).
@@ -47,6 +47,7 @@ This project is composed of 3 feature-gated layers:
 | [8620] | JMAP autodiscovery: DNS SRV origin lookup and well-known session probe, chained into a session-URL resolve (requires `rfc8620`) |
 | [8414] | OAuth 2.0 authorization server metadata: resolve an issuer into its authorization, token and registration endpoints (requires `rfc8414`) |
 | [9728] | OAuth 2.0 protected resource metadata: resolve a resource into the authorization servers that can issue tokens for it (requires `rfc9728`) |
+| [OAuth public] | OAuth profile for native clients: name the resource a token for a server is asked with, IMAP and SMTP servers included, out of the authorization server metadata (requires `rfc8414`) |
 
 [Autoconfig]: https://wiki.mozilla.org/Thunderbird:Autoconfiguration
 [PACC]: https://datatracker.ietf.org/doc/html/draft-ietf-mailmaint-pacc-02
@@ -56,6 +57,7 @@ This project is composed of 3 feature-gated layers:
 [8620]: https://datatracker.ietf.org/doc/html/rfc8620
 [8414]: https://datatracker.ietf.org/doc/html/rfc8414
 [9728]: https://datatracker.ietf.org/doc/html/rfc9728
+[OAuth public]: https://datatracker.ietf.org/doc/html/draft-ietf-mailmaint-oauth-public-08
 
 ## Installation
 
@@ -87,7 +89,27 @@ pim-discovery auth server https://api.fastmail.com
 pim-discovery --json all user@fastmail.com
 ```
 
-Run `pim-discovery --help` for the full command tree, flags and TLS options. See documentation at [docs.rs](https://docs.rs/io-pim-discovery/latest/io_pim_discovery).
+Run `pim-discovery --help` for the full command tree, flags and TLS options.
+
+As a library, an application declares its catalogue once with io-free's `app!`, then calls the commands of `DiscoveryRun` on it, lending each the `DiscoverySession` of one resolver, which holds the profiles, the DNS read deadline, the secure-only mode, the redirect policy and the HTTP connections kept from command to command:
+
+```rust,ignore
+use io_pim_discovery::client::{DiscoveryRun, DiscoverySession};
+
+io_free::app! {
+    net: io_net_std;
+    env: io_env_std;
+}
+
+let mut app = App::new(&config);
+let mut session = DiscoverySession::new("tcp://1.1.1.1:53".parse()?);
+
+let report = app.discovery_mail_srv_lookup(&mut session, "example.org")?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `DiscoveryRunAsync`, each a `Send` future. The compose orchestrator takes a `DiscoveryComposeRunners`, building an `App` and a session per command on each of its threads.
+
+See documentation at [docs.rs](https://docs.rs/io-pim-discovery/latest/io_pim_discovery).
 
 ## Examples
 

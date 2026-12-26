@@ -7,11 +7,14 @@
 //! [`DiscoveryServiceConfig`] flatten each mechanism's native document into
 //! that shape.
 
+use core::fmt;
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_http::rfc3986::redact::HttpUrlLog;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -24,13 +27,18 @@ use crate::compose::providers::DiscoveryKnownProvider;
 use crate::pacc::config::DiscoveryPaccConfig;
 #[cfg(feature = "rfc6186")]
 use crate::rfc6186::service::{DiscoverySrvReport, DiscoverySrvService};
+#[cfg(feature = "rfc6764")]
+use crate::rfc6764::service::DiscoveryDavService;
 
 /// One discovered way to use one service: where to connect, how to
 /// authenticate, and which mechanism found it.
 ///
 /// It serializes with its `source` and `trust` as strings and, when a
 /// fixed rule matched, the provider in a `provider` field of its own.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Its [`Debug`](fmt::Debug) shows the URLs through io-http's
+/// [`HttpUrlLog`] and the username redacted.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(
     into = "DiscoveryServiceConfigWire",
     try_from = "DiscoveryServiceConfigWire"
@@ -124,6 +132,56 @@ impl DiscoveryServiceConfig {
         urls
     }
 
+    /// Returns the service and origin whose well-known URI (RFC 6764 §5)
+    /// leads to the DAV context root of this config: an advertised (not
+    /// yet resolved) CalDAV or CardDAV endpoint whose URL carries no
+    /// path. `None` for anything else.
+    #[cfg(feature = "rfc6764")]
+    pub fn dav_origin(&self) -> Option<(DiscoveryDavService, Url)> {
+        let service = match self.service {
+            DiscoveryService::Caldav => DiscoveryDavService::Caldav,
+            DiscoveryService::Carddav => DiscoveryDavService::Carddav,
+            _ => return None,
+        };
+        if self.resolved {
+            return None;
+        }
+
+        let DiscoveryEndpoint::Http(raw) = &self.endpoint else {
+            return None;
+        };
+        let mut url = Url::parse(raw).ok()?;
+        if !matches!(url.path(), "" | "/")
+            || url.query().is_some()
+            || !matches!(url.scheme(), "http" | "https")
+        {
+            return None;
+        }
+
+        url.set_path("/");
+        url.set_fragment(None);
+        Some((service, url))
+    }
+
+    /// Takes the context root its [`dav_origin`](Self::dav_origin) led to
+    /// as the endpoint, now resolved, unauthenticated when the origin was
+    /// not `https`.
+    ///
+    /// A resolved endpoint keeps its host against the backend an SRV
+    /// record names (see [`DiscoveryConfigCollector`]), which the
+    /// provider's authorization server may give no token for.
+    ///
+    /// [`DiscoveryConfigCollector`]: crate::compose::collect::DiscoveryConfigCollector
+    #[cfg(feature = "rfc6764")]
+    pub fn set_dav_root(&mut self, root: &Url) {
+        if !self.is_secure() {
+            self.trust = DiscoveryConfigTrust::Unauthenticated;
+        }
+
+        self.endpoint = DiscoveryEndpoint::Http(root.to_string());
+        self.resolved = true;
+    }
+
     /// Refines the password and bearer methods from the schemes the
     /// service endpoint advertised on its unauthenticated 401 (PACC
     /// §5.4.2): the endpoint's own advertisement beats any
@@ -185,9 +243,9 @@ impl DiscoveryServiceConfig {
         }
     }
 
-    /// Binds every OAuth grant to the RFC 8707 resource the endpoint's
-    /// RFC 9728 metadata names, with the scopes it advertises when it
-    /// lists any.
+    /// Gives every OAuth grant the scopes the endpoint's RFC 9728
+    /// metadata advertises, when it lists any, and the RFC 8707 resource
+    /// it names, when the authorization server gave none.
     #[cfg(feature = "rfc9728")]
     pub(crate) fn set_oauth_resource(&mut self, resource: &str, scopes: &[String]) {
         for method in &mut self.auth {
@@ -205,7 +263,9 @@ impl DiscoveryServiceConfig {
                 continue;
             };
 
-            *target = Some(resource.to_string());
+            if target.is_none() {
+                *target = Some(resource.to_string());
+            }
 
             if !scopes.is_empty() {
                 *scopes_supported = scopes.to_vec();
@@ -484,6 +544,54 @@ impl DiscoveryServiceConfig {
     }
 }
 
+impl fmt::Debug for DiscoveryServiceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let username = self.username.as_ref().map(|_| "[REDACTED]");
+
+        f.debug_struct("DiscoveryServiceConfig")
+            .field("service", &self.service)
+            .field("endpoint", &self.endpoint)
+            .field("username", &username)
+            .field("auth", &self.auth)
+            .field("source", &self.source)
+            .field("resolved", &self.resolved)
+            .field("trust", &self.trust)
+            .finish()
+    }
+}
+
+impl TryFrom<DiscoveryServiceConfigWire> for DiscoveryServiceConfig {
+    type Error = &'static str;
+
+    fn try_from(wire: DiscoveryServiceConfigWire) -> Result<Self, Self::Error> {
+        let source = match wire.source {
+            DiscoveryConfigSourceWire::Provider => match wire.provider {
+                Some(provider) => DiscoveryConfigSource::Provider(provider),
+                None => return Err("Provider source without a provider field"),
+            },
+            DiscoveryConfigSourceWire::Pacc => DiscoveryConfigSource::Pacc,
+            DiscoveryConfigSourceWire::IspMain => DiscoveryConfigSource::IspMain,
+            DiscoveryConfigSourceWire::IspFallback => DiscoveryConfigSource::IspFallback,
+            DiscoveryConfigSourceWire::Mailconf => DiscoveryConfigSource::Mailconf,
+            DiscoveryConfigSourceWire::Ispdb => DiscoveryConfigSource::Ispdb,
+            DiscoveryConfigSourceWire::Mx => DiscoveryConfigSource::Mx,
+            DiscoveryConfigSourceWire::Srv => DiscoveryConfigSource::Srv,
+            DiscoveryConfigSourceWire::Dav => DiscoveryConfigSource::Dav,
+            DiscoveryConfigSourceWire::Jmap => DiscoveryConfigSource::Jmap,
+        };
+
+        Ok(Self {
+            service: wire.service,
+            endpoint: wire.endpoint,
+            username: wire.username,
+            auth: wire.auth,
+            source,
+            resolved: wire.resolved,
+            trust: wire.trust,
+        })
+    }
+}
+
 /// A PIM service kind.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -519,7 +627,10 @@ pub enum DiscoveryService {
 }
 
 /// Where to reach a service.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Its [`Debug`](fmt::Debug) shows an HTTP endpoint through io-http's
+/// [`HttpUrlLog`].
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DiscoveryEndpoint {
     /// Text protocol endpoint (IMAP, POP3, SMTP, ManageSieve).
@@ -578,11 +689,288 @@ impl DiscoveryEndpoint {
     }
 }
 
+impl fmt::Debug for DiscoveryEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp {
+                host,
+                port,
+                security,
+            } => f
+                .debug_struct("Tcp")
+                .field("host", host)
+                .field("port", port)
+                .field("security", security)
+                .finish(),
+            Self::Http(url) => f.debug_tuple("Http").field(&HttpUrlLog(url)).finish(),
+        }
+    }
+}
+
+/// Transport security of a TCP service endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiscoverySecurity {
+    /// Unencrypted connection.
+    Plain,
+    /// Opportunistic TLS via the STARTTLS command.
+    Starttls,
+    /// Implicit TLS from the first byte.
+    Tls,
+}
+
+/// How a client can authenticate against a service.
+///
+/// Its [`Debug`](fmt::Debug) shows the URLs, the issuer and the
+/// resource included, through io-http's [`HttpUrlLog`].
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum DiscoveryAuthMethod {
+    /// Username and password login (possibly an app password).
+    Password,
+
+    /// Bearer token (RFC 6750), e.g. a provider-issued API token.
+    Bearer,
+
+    /// OAuth 2.0 authorization code grant (RFC 6749 §4.1).
+    OauthAuthorizationCodeGrant {
+        /// URL of the authorization server's authorization endpoint.
+        authorization_endpoint: String,
+        /// URL of the authorization server's token endpoint.
+        token_endpoint: String,
+        /// Space-delimited set of requested scopes, if known.
+        scope: Option<String>,
+        /// The RFC 8707 resource indicator the token is meant for: the
+        /// one the authorization server gives the endpoint, else the one
+        /// the endpoint's RFC 9728 metadata names. An absolute URL, or
+        /// the bare hostname of a server speaking no HTTP.
+        #[serde(default)]
+        resource: Option<String>,
+        /// The scopes the authorization server, or the protected resource
+        /// when it publishes metadata, advertises.
+        #[serde(default)]
+        scopes_supported: Vec<String>,
+    },
+
+    /// OAuth 2.0 device authorization grant (RFC 8628).
+    OauthDeviceAuthorizationGrant {
+        /// URL of the device authorization endpoint.
+        device_authorization_endpoint: String,
+        /// URL of the authorization server's token endpoint.
+        token_endpoint: String,
+        /// Space-delimited set of requested scopes, if known.
+        scope: Option<String>,
+        /// The RFC 8707 resource indicator the token is meant for: the
+        /// one the authorization server gives the endpoint, else the one
+        /// the endpoint's RFC 9728 metadata names. An absolute URL, or
+        /// the bare hostname of a server speaking no HTTP.
+        #[serde(default)]
+        resource: Option<String>,
+        /// The scopes the authorization server, or the protected resource
+        /// when it publishes metadata, advertises.
+        #[serde(default)]
+        scopes_supported: Vec<String>,
+    },
+
+    /// OAuth 2.0 with grant types not known yet: the issuer's RFC
+    /// 8414 authorization server metadata lists the endpoints and
+    /// supported grants.
+    OauthIssuer(String),
+}
+
+impl fmt::Debug for DiscoveryAuthMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password => f.write_str("Password"),
+            Self::Bearer => f.write_str("Bearer"),
+            Self::OauthAuthorizationCodeGrant {
+                authorization_endpoint,
+                token_endpoint,
+                scope,
+                resource: target,
+                scopes_supported,
+            } => f
+                .debug_struct("OauthAuthorizationCodeGrant")
+                .field(
+                    "authorization_endpoint",
+                    &HttpUrlLog(authorization_endpoint),
+                )
+                .field("token_endpoint", &HttpUrlLog(token_endpoint))
+                .field("scope", scope)
+                .field("resource", &target.as_deref().map(HttpUrlLog))
+                .field("scopes_supported", scopes_supported)
+                .finish(),
+            Self::OauthDeviceAuthorizationGrant {
+                device_authorization_endpoint,
+                token_endpoint,
+                scope,
+                resource: target,
+                scopes_supported,
+            } => f
+                .debug_struct("OauthDeviceAuthorizationGrant")
+                .field(
+                    "device_authorization_endpoint",
+                    &HttpUrlLog(device_authorization_endpoint),
+                )
+                .field("token_endpoint", &HttpUrlLog(token_endpoint))
+                .field("scope", scope)
+                .field("resource", &target.as_deref().map(HttpUrlLog))
+                .field("scopes_supported", scopes_supported)
+                .finish(),
+            Self::OauthIssuer(issuer) => f
+                .debug_tuple("OauthIssuer")
+                .field(&HttpUrlLog(issuer))
+                .finish(),
+        }
+    }
+}
+
+/// The mechanism that produced a config.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiscoveryConfigSource {
+    /// A fixed provider rule (domain or MX match).
+    Provider(DiscoveryKnownProvider),
+    /// PACC discovery.
+    Pacc,
+    /// The autoconfig ISP main URL.
+    IspMain,
+    /// The autoconfig ISP fallback URL.
+    IspFallback,
+    /// The autoconfig document behind the mailconf TXT redirect.
+    Mailconf,
+    /// The Thunderbird ISPDB.
+    Ispdb,
+    /// The autoconfig of the provider named by the MX records: its ISP
+    /// main URL, then its ISPDB entry.
+    Mx,
+    /// RFC 6186 SRV records.
+    Srv,
+    /// RFC 6764 CalDAV/CardDAV resolve.
+    Dav,
+    /// RFC 8620 JMAP resolve.
+    Jmap,
+}
+
+/// What vouches that a config belongs to the address's domain.
+///
+/// A document is trusted as the origin it was asked of only when it
+/// came from that origin, over TLS: an autoconfig or PACC document a
+/// host fetched over a redirect it decided to follow to another origin
+/// (another scheme, host or port), or through a hop in clear, is
+/// [`Unauthenticated`](Self::Unauthenticated) whatever its source.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiscoveryConfigTrust {
+    /// A rule built into the library matched the domain itself.
+    Rule,
+    /// The domain, answering over TLS under its own name.
+    Domain,
+    /// A fixed third party, answering over TLS.
+    ThirdParty,
+    /// Nothing: a DNS answer named the host, an exchange ran in clear,
+    /// or a redirect led to another origin.
+    #[default]
+    Unauthenticated,
+}
+
+/// The serialized shape of a [`DiscoveryServiceConfig`].
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryServiceConfigWire {
+    service: DiscoveryService,
+    endpoint: DiscoveryEndpoint,
+    username: Option<String>,
+    auth: Vec<DiscoveryAuthMethod>,
+    source: DiscoveryConfigSourceWire,
+    #[serde(default)]
+    resolved: bool,
+    #[serde(default)]
+    trust: DiscoveryConfigTrust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<DiscoveryKnownProvider>,
+}
+
+impl From<DiscoveryServiceConfig> for DiscoveryServiceConfigWire {
+    fn from(config: DiscoveryServiceConfig) -> Self {
+        let (source, provider) = match config.source {
+            DiscoveryConfigSource::Provider(p) => (DiscoveryConfigSourceWire::Provider, Some(p)),
+            DiscoveryConfigSource::Pacc => (DiscoveryConfigSourceWire::Pacc, None),
+            DiscoveryConfigSource::IspMain => (DiscoveryConfigSourceWire::IspMain, None),
+            DiscoveryConfigSource::IspFallback => (DiscoveryConfigSourceWire::IspFallback, None),
+            DiscoveryConfigSource::Mailconf => (DiscoveryConfigSourceWire::Mailconf, None),
+            DiscoveryConfigSource::Ispdb => (DiscoveryConfigSourceWire::Ispdb, None),
+            DiscoveryConfigSource::Mx => (DiscoveryConfigSourceWire::Mx, None),
+            DiscoveryConfigSource::Srv => (DiscoveryConfigSourceWire::Srv, None),
+            DiscoveryConfigSource::Dav => (DiscoveryConfigSourceWire::Dav, None),
+            DiscoveryConfigSource::Jmap => (DiscoveryConfigSourceWire::Jmap, None),
+        };
+
+        Self {
+            service: config.service,
+            endpoint: config.endpoint,
+            username: config.username,
+            auth: config.auth,
+            source,
+            resolved: config.resolved,
+            trust: config.trust,
+            provider,
+        }
+    }
+}
+
+/// The serialized [`DiscoveryConfigSource`], the provider left out.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum DiscoveryConfigSourceWire {
+    Provider,
+    Pacc,
+    IspMain,
+    IspFallback,
+    Mailconf,
+    Ispdb,
+    Mx,
+    Srv,
+    Dav,
+    Jmap,
+}
+
+/// Substitutes the Mozilla autoconfig placeholders (%EMAILADDRESS%,
+/// %EMAILLOCALPART%, %EMAILDOMAIN%) in a hostname or username value.
+#[cfg(feature = "autoconfig")]
+fn substitute(value: &str, email: &str) -> String {
+    let (local_part, domain) = email.split_once('@').unwrap_or((email, ""));
+
+    value
+        .replace("%EMAILADDRESS%", email)
+        .replace("%EMAILLOCALPART%", local_part)
+        .replace("%EMAILDOMAIN%", domain)
+}
+
+/// Returns the well-known port for a service and security
+/// combination, used when a mechanism omits the port.
+#[cfg(feature = "autoconfig")]
+fn default_port(service: DiscoveryService, security: DiscoverySecurity) -> Option<u16> {
+    match (service, security) {
+        (DiscoveryService::Imap, DiscoverySecurity::Tls) => Some(993),
+        (DiscoveryService::Imap, _) => Some(143),
+        (DiscoveryService::Pop3, DiscoverySecurity::Tls) => Some(995),
+        (DiscoveryService::Pop3, _) => Some(110),
+        (DiscoveryService::Smtp, DiscoverySecurity::Tls) => Some(465),
+        (DiscoveryService::Smtp, DiscoverySecurity::Starttls) => Some(587),
+        (DiscoveryService::Smtp, DiscoverySecurity::Plain) => Some(25),
+        (DiscoveryService::Managesieve, _) => Some(4190),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::{string::ToString, vec, vec::Vec};
 
     use serde_json::{Value, from_value, to_value};
+    #[cfg(feature = "autoconfig")]
+    use serde_xml_rs::from_str;
 
     use crate::compose::{
         config::{
@@ -591,6 +979,83 @@ mod tests {
         },
         providers::DiscoveryKnownProvider,
     };
+
+    #[cfg(feature = "rfc9728")]
+    fn jmap(auth: Vec<DiscoveryAuthMethod>) -> DiscoveryServiceConfig {
+        DiscoveryServiceConfig {
+            service: DiscoveryService::Jmap,
+            endpoint: DiscoveryEndpoint::Http("https://api.example.com/jmap/session".to_string()),
+            username: None,
+            auth,
+            source: DiscoveryConfigSource::Jmap,
+            resolved: false,
+            trust: DiscoveryConfigTrust::Domain,
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rfc9728")]
+    fn resource_servers_become_issuers_only_without_oauth() {
+        let servers = ["https://as.example.com/".to_string()];
+
+        let mut bare = jmap(vec![DiscoveryAuthMethod::Bearer]);
+        bare.add_resource_issuers(&servers);
+        assert_eq!(
+            bare.auth,
+            vec![
+                DiscoveryAuthMethod::Bearer,
+                DiscoveryAuthMethod::OauthIssuer("https://as.example.com/".to_string()),
+            ],
+        );
+
+        let issuer = DiscoveryAuthMethod::OauthIssuer("https://pacc.example.com".to_string());
+        let mut discovered = jmap(vec![issuer.clone()]);
+        discovered.add_resource_issuers(&servers);
+        assert_eq!(discovered.auth, vec![issuer]);
+    }
+
+    #[test]
+    #[cfg(feature = "rfc9728")]
+    fn resource_binds_every_grant_keeping_server_scopes_when_it_lists_none() {
+        let mut config = jmap(vec![
+            DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
+                authorization_endpoint: "https://as.example.com/authorize".to_string(),
+                token_endpoint: "https://as.example.com/token".to_string(),
+                scope: None,
+                resource: None,
+                scopes_supported: vec!["openid".to_string(), "mail".to_string()],
+            },
+            DiscoveryAuthMethod::Bearer,
+        ]);
+
+        config.set_oauth_resource("https://api.example.com/jmap/session", &[]);
+        let DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
+            resource,
+            scopes_supported,
+            ..
+        } = &config.auth[0]
+        else {
+            panic!("expected the grant first");
+        };
+        assert_eq!(
+            resource.as_deref(),
+            Some("https://api.example.com/jmap/session")
+        );
+        assert_eq!(scopes_supported, &["openid", "mail"]);
+
+        config.set_oauth_resource(
+            "https://api.example.com/jmap/session",
+            &["mail".to_string()],
+        );
+        let DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
+            scopes_supported, ..
+        } = &config.auth[0]
+        else {
+            panic!("expected the grant first");
+        };
+        assert_eq!(scopes_supported, &["mail"]);
+        assert_eq!(config.auth[1], DiscoveryAuthMethod::Bearer);
+    }
 
     #[cfg(feature = "rfc6186")]
     #[test]
@@ -659,7 +1124,7 @@ mod tests {
   </emailProvider>
 </clientConfig>"#;
 
-        let document = serde_xml_rs::from_str(xml).unwrap();
+        let document = from_str(xml).unwrap();
         let configs = DiscoveryServiceConfig::from_autoconfig(
             &document,
             "anna@example.com",
@@ -708,83 +1173,6 @@ mod tests {
         // Unknown schemes leave the config as discovered.
         config.refine_auth(&["negotiate".to_string()]);
         assert!(config.auth.contains(&DiscoveryAuthMethod::Bearer));
-    }
-
-    #[cfg(feature = "rfc9728")]
-    fn jmap(auth: vec::Vec<DiscoveryAuthMethod>) -> DiscoveryServiceConfig {
-        DiscoveryServiceConfig {
-            service: DiscoveryService::Jmap,
-            endpoint: DiscoveryEndpoint::Http("https://api.example.com/jmap/session".to_string()),
-            username: None,
-            auth,
-            source: DiscoveryConfigSource::Jmap,
-            resolved: false,
-            trust: DiscoveryConfigTrust::Domain,
-        }
-    }
-
-    #[cfg(feature = "rfc9728")]
-    #[test]
-    fn resource_servers_become_issuers_only_without_oauth() {
-        let servers = ["https://as.example.com/".to_string()];
-
-        let mut bare = jmap(vec![DiscoveryAuthMethod::Bearer]);
-        bare.add_resource_issuers(&servers);
-        assert_eq!(
-            bare.auth,
-            vec![
-                DiscoveryAuthMethod::Bearer,
-                DiscoveryAuthMethod::OauthIssuer("https://as.example.com/".to_string()),
-            ],
-        );
-
-        let issuer = DiscoveryAuthMethod::OauthIssuer("https://pacc.example.com".to_string());
-        let mut discovered = jmap(vec![issuer.clone()]);
-        discovered.add_resource_issuers(&servers);
-        assert_eq!(discovered.auth, vec![issuer]);
-    }
-
-    #[cfg(feature = "rfc9728")]
-    #[test]
-    fn resource_binds_every_grant_keeping_server_scopes_when_it_lists_none() {
-        let mut config = jmap(vec![
-            DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
-                authorization_endpoint: "https://as.example.com/authorize".to_string(),
-                token_endpoint: "https://as.example.com/token".to_string(),
-                scope: None,
-                resource: None,
-                scopes_supported: vec!["openid".to_string(), "mail".to_string()],
-            },
-            DiscoveryAuthMethod::Bearer,
-        ]);
-
-        config.set_oauth_resource("https://api.example.com/jmap/session", &[]);
-        let DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
-            resource,
-            scopes_supported,
-            ..
-        } = &config.auth[0]
-        else {
-            panic!("expected the grant first");
-        };
-        assert_eq!(
-            resource.as_deref(),
-            Some("https://api.example.com/jmap/session")
-        );
-        assert_eq!(scopes_supported, &["openid", "mail"]);
-
-        config.set_oauth_resource(
-            "https://api.example.com/jmap/session",
-            &["mail".to_string()],
-        );
-        let DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
-            scopes_supported, ..
-        } = &config.auth[0]
-        else {
-            panic!("expected the grant first");
-        };
-        assert_eq!(scopes_supported, &["mail"]);
-        assert_eq!(config.auth[1], DiscoveryAuthMethod::Bearer);
     }
 
     #[test]
@@ -934,233 +1322,27 @@ mod tests {
         assert!(dav("http://dav.example.com/dav/").probe_urls().is_empty());
         assert_eq!(dav("https://dav.example.com/dav/").probe_urls().len(), 2);
     }
-}
 
-/// Transport security of a TCP service endpoint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DiscoverySecurity {
-    /// Unencrypted connection.
-    Plain,
-    /// Opportunistic TLS via the STARTTLS command.
-    Starttls,
-    /// Implicit TLS from the first byte.
-    Tls,
-}
-
-/// How a client can authenticate against a service.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum DiscoveryAuthMethod {
-    /// Username and password login (possibly an app password).
-    Password,
-
-    /// Bearer token (RFC 6750), e.g. a provider-issued API token.
-    Bearer,
-
-    /// OAuth 2.0 authorization code grant (RFC 6749 §4.1).
-    OauthAuthorizationCodeGrant {
-        /// URL of the authorization server's authorization endpoint.
-        authorization_endpoint: String,
-        /// URL of the authorization server's token endpoint.
-        token_endpoint: String,
-        /// Space-delimited set of requested scopes, if known.
-        scope: Option<String>,
-        /// The RFC 8707 resource indicator the token is meant for, when
-        /// the endpoint publishes RFC 9728 protected resource metadata.
-        #[serde(default)]
-        resource: Option<String>,
-        /// The scopes the authorization server, or the protected resource
-        /// when it publishes metadata, advertises.
-        #[serde(default)]
-        scopes_supported: Vec<String>,
-    },
-
-    /// OAuth 2.0 device authorization grant (RFC 8628).
-    OauthDeviceAuthorizationGrant {
-        /// URL of the device authorization endpoint.
-        device_authorization_endpoint: String,
-        /// URL of the authorization server's token endpoint.
-        token_endpoint: String,
-        /// Space-delimited set of requested scopes, if known.
-        scope: Option<String>,
-        /// The RFC 8707 resource indicator the token is meant for, when
-        /// the endpoint publishes RFC 9728 protected resource metadata.
-        #[serde(default)]
-        resource: Option<String>,
-        /// The scopes the authorization server, or the protected resource
-        /// when it publishes metadata, advertises.
-        #[serde(default)]
-        scopes_supported: Vec<String>,
-    },
-
-    /// OAuth 2.0 with grant types not known yet: the issuer's RFC
-    /// 8414 authorization server metadata lists the endpoints and
-    /// supported grants.
-    OauthIssuer(String),
-}
-
-/// The mechanism that produced a config.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DiscoveryConfigSource {
-    /// A fixed provider rule (domain or MX match).
-    Provider(DiscoveryKnownProvider),
-    /// PACC discovery.
-    Pacc,
-    /// The autoconfig ISP main URL.
-    IspMain,
-    /// The autoconfig ISP fallback URL.
-    IspFallback,
-    /// The autoconfig document behind the mailconf TXT redirect.
-    Mailconf,
-    /// The Thunderbird ISPDB.
-    Ispdb,
-    /// The autoconfig of the provider named by the MX records: its ISP
-    /// main URL, then its ISPDB entry.
-    Mx,
-    /// RFC 6186 SRV records.
-    Srv,
-    /// RFC 6764 CalDAV/CardDAV resolve.
-    Dav,
-    /// RFC 8620 JMAP resolve.
-    Jmap,
-}
-
-/// What vouches that a config belongs to the address's domain.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DiscoveryConfigTrust {
-    /// A rule built into the library matched the domain itself.
-    Rule,
-    /// The domain, answering over TLS under its own name.
-    Domain,
-    /// A fixed third party, answering over TLS.
-    ThirdParty,
-    /// Nothing: a DNS answer named the host, or an exchange ran in
-    /// clear.
-    #[default]
-    Unauthenticated,
-}
-
-/// The serialized shape of a [`DiscoveryServiceConfig`].
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DiscoveryServiceConfigWire {
-    service: DiscoveryService,
-    endpoint: DiscoveryEndpoint,
-    username: Option<String>,
-    auth: Vec<DiscoveryAuthMethod>,
-    source: DiscoveryConfigSourceWire,
-    #[serde(default)]
-    resolved: bool,
-    #[serde(default)]
-    trust: DiscoveryConfigTrust,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<DiscoveryKnownProvider>,
-}
-
-/// The serialized [`DiscoveryConfigSource`], the provider left out.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum DiscoveryConfigSourceWire {
-    Provider,
-    Pacc,
-    IspMain,
-    IspFallback,
-    Mailconf,
-    Ispdb,
-    Mx,
-    Srv,
-    Dav,
-    Jmap,
-}
-
-impl From<DiscoveryServiceConfig> for DiscoveryServiceConfigWire {
-    fn from(config: DiscoveryServiceConfig) -> Self {
-        let (source, provider) = match config.source {
-            DiscoveryConfigSource::Provider(p) => (DiscoveryConfigSourceWire::Provider, Some(p)),
-            DiscoveryConfigSource::Pacc => (DiscoveryConfigSourceWire::Pacc, None),
-            DiscoveryConfigSource::IspMain => (DiscoveryConfigSourceWire::IspMain, None),
-            DiscoveryConfigSource::IspFallback => (DiscoveryConfigSourceWire::IspFallback, None),
-            DiscoveryConfigSource::Mailconf => (DiscoveryConfigSourceWire::Mailconf, None),
-            DiscoveryConfigSource::Ispdb => (DiscoveryConfigSourceWire::Ispdb, None),
-            DiscoveryConfigSource::Mx => (DiscoveryConfigSourceWire::Mx, None),
-            DiscoveryConfigSource::Srv => (DiscoveryConfigSourceWire::Srv, None),
-            DiscoveryConfigSource::Dav => (DiscoveryConfigSourceWire::Dav, None),
-            DiscoveryConfigSource::Jmap => (DiscoveryConfigSourceWire::Jmap, None),
-        };
-
-        Self {
-            service: config.service,
-            endpoint: config.endpoint,
-            username: config.username,
-            auth: config.auth,
-            source,
-            resolved: config.resolved,
-            trust: config.trust,
-            provider,
-        }
-    }
-}
-
-impl TryFrom<DiscoveryServiceConfigWire> for DiscoveryServiceConfig {
-    type Error = &'static str;
-
-    fn try_from(wire: DiscoveryServiceConfigWire) -> Result<Self, Self::Error> {
-        let source = match wire.source {
-            DiscoveryConfigSourceWire::Provider => match wire.provider {
-                Some(provider) => DiscoveryConfigSource::Provider(provider),
-                None => return Err("Provider source without a provider field"),
+    /// A config prints its URLs redacted and no username.
+    #[test]
+    fn the_debug_of_a_config_redacts_its_urls_and_username() {
+        let url = "https://dav.example.com/dav/?token=s3cr3t";
+        let mut config = DiscoveryServiceConfig::from_jmap(url, &[], DiscoveryConfigTrust::Domain);
+        config.username = Some("anna@example.org".to_string());
+        config.auth = vec![
+            DiscoveryAuthMethod::OauthIssuer("https://id.example.com/?k=s3cr3t".to_string()),
+            DiscoveryAuthMethod::OauthAuthorizationCodeGrant {
+                authorization_endpoint: "https://id.example.com/auth?k=s3cr3t".to_string(),
+                token_endpoint: "https://id.example.com/token?k=s3cr3t".to_string(),
+                scope: None,
+                resource: Some("https://dav.example.com/?k=s3cr3t".to_string()),
+                scopes_supported: Vec::new(),
             },
-            DiscoveryConfigSourceWire::Pacc => DiscoveryConfigSource::Pacc,
-            DiscoveryConfigSourceWire::IspMain => DiscoveryConfigSource::IspMain,
-            DiscoveryConfigSourceWire::IspFallback => DiscoveryConfigSource::IspFallback,
-            DiscoveryConfigSourceWire::Mailconf => DiscoveryConfigSource::Mailconf,
-            DiscoveryConfigSourceWire::Ispdb => DiscoveryConfigSource::Ispdb,
-            DiscoveryConfigSourceWire::Mx => DiscoveryConfigSource::Mx,
-            DiscoveryConfigSourceWire::Srv => DiscoveryConfigSource::Srv,
-            DiscoveryConfigSourceWire::Dav => DiscoveryConfigSource::Dav,
-            DiscoveryConfigSourceWire::Jmap => DiscoveryConfigSource::Jmap,
-        };
+        ];
 
-        Ok(Self {
-            service: wire.service,
-            endpoint: wire.endpoint,
-            username: wire.username,
-            auth: wire.auth,
-            source,
-            resolved: wire.resolved,
-            trust: wire.trust,
-        })
-    }
-}
-
-/// Substitutes the Mozilla autoconfig placeholders (%EMAILADDRESS%,
-/// %EMAILLOCALPART%, %EMAILDOMAIN%) in a hostname or username value.
-#[cfg(feature = "autoconfig")]
-fn substitute(value: &str, email: &str) -> String {
-    let (local_part, domain) = email.split_once('@').unwrap_or((email, ""));
-
-    value
-        .replace("%EMAILADDRESS%", email)
-        .replace("%EMAILLOCALPART%", local_part)
-        .replace("%EMAILDOMAIN%", domain)
-}
-
-/// Returns the well-known port for a service and security
-/// combination, used when a mechanism omits the port.
-#[cfg(feature = "autoconfig")]
-fn default_port(service: DiscoveryService, security: DiscoverySecurity) -> Option<u16> {
-    match (service, security) {
-        (DiscoveryService::Imap, DiscoverySecurity::Tls) => Some(993),
-        (DiscoveryService::Imap, _) => Some(143),
-        (DiscoveryService::Pop3, DiscoverySecurity::Tls) => Some(995),
-        (DiscoveryService::Pop3, _) => Some(110),
-        (DiscoveryService::Smtp, DiscoverySecurity::Tls) => Some(465),
-        (DiscoveryService::Smtp, DiscoverySecurity::Starttls) => Some(587),
-        (DiscoveryService::Smtp, DiscoverySecurity::Plain) => Some(25),
-        (DiscoveryService::Managesieve, _) => Some(4190),
-        _ => None,
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(!shown.contains("anna"), "{shown}");
+        assert!(shown.contains("dav.example.com"), "{shown}");
     }
 }

@@ -107,14 +107,15 @@ mod tests {
     use alloc::{
         collections::BTreeSet,
         string::{String, ToString},
-        vec,
         vec::Vec,
     };
 
-    use super::DiscoveryConfigCollector;
-    use crate::compose::config::{
-        DiscoveryConfigSource, DiscoveryConfigTrust, DiscoveryEndpoint, DiscoverySecurity,
-        DiscoveryService, DiscoveryServiceConfig,
+    use crate::compose::{
+        collect::DiscoveryConfigCollector,
+        config::{
+            DiscoveryConfigSource, DiscoveryConfigTrust, DiscoveryEndpoint, DiscoverySecurity,
+            DiscoveryService, DiscoveryServiceConfig,
+        },
     };
 
     /// A CardDAV config, vouched by the domain when PACC is its source.

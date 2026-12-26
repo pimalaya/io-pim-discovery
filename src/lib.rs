@@ -1,6 +1,8 @@
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+//! # io-pim-discovery
+//!
 //! I/O-free discovery of PIM (email, calendar, contacts) services.
 //!
 //! Given an email address or a domain, the coroutines here find where
@@ -11,20 +13,56 @@
 //! OAuth 2.0 authorization-server and protected-resource metadata
 //! (RFC 8414, RFC 9728).
 //!
-//! Like the rest of the io-* family the crate is layered. The
-//! coroutine layer is no_std state machines that emit read and write
-//! requests without performing any I/O, one module per mechanism or
-//! RFC, behind the client feature. The std layer wraps them into
-//! standard, blocking clients over a stream, and the stream feature
-//! adds the ones opening their own connections. The CLI layer, behind
-//! the cli feature, exposes discovery as a command-line binary. One
-//! mechanism needs std without the std layer: autoconfig, whose XML
-//! parser is a std crate.
+//! ## The coroutines
 //!
-//! The compose module reduces the individual mechanisms into a single
-//! ranked list of service configurations, and the shared module holds
-//! the DNS and HTTP plumbing they have in common. Every module sits
-//! behind a cargo feature named after its mechanism or RFC.
+//! Every coroutine is an `async fn` taking an [io-free] `Io` token
+//! first, written on io-free's core: it performs no I/O, each request
+//! it awaits suspending it until its host answers. Each is bounded by
+//! the requests it asks, never by a concrete vocabulary:
+//!
+//! - a DNS lookup asks io-net's network requests (connect, read,
+//!   write, close) to speak DNS over TCP to a `tcp://host:port`
+//!   resolver, with the RFC 1035 length framing, or io-http's
+//!   `HttpSend` to speak DNS over HTTPS (RFC 8484) to an `https://`
+//!   one ([`coroutine::DiscoveryDnsIo`]);
+//! - an HTTP probe asks io-http's `HttpSend`, and `HttpRedirectDecide`
+//!   where a redirect belongs to the discovery (a well-known URI, an
+//!   autoconfig or metadata document): the coroutine proposes, the
+//!   host decides, and the coroutine alone builds the next request,
+//!   never leaving HTTP or TLS whatever the host answers
+//!   ([`coroutine::DiscoveryHttpIo`]).
+//!
+//! [`coroutine::Discovery`] is the vocabulary holding them all. One
+//! module per mechanism or RFC holds its coroutines, behind a cargo
+//! feature named after it; the `shared` module holds the DNS
+//! transport, the HTTP fetch and the redirect walk they have in
+//! common.
+//!
+//! ## The commands
+//!
+//! The crate ships no client building its own host. The `client`
+//! module, there as soon as one mechanism is, extends io-free's runners
+//! with the `DiscoveryRun` and `DiscoveryRunAsync` traits, one command
+//! per coroutine: an application declares its catalogue with io-free's
+//! `app!` (io-net-std's net module, say) and calls the commands on its
+//! `App`, each lent a `DiscoverySession` (the resolver, the profiles,
+//! the DNS read deadline, the secure-only mode, the redirect policy and
+//! the HTTP connections). A command runs its coroutine inside a layer
+//! answering the exchanges with io-http's layer and forwarding the
+//! network requests of DNS over TCP to the catalogue. The application
+//! picks the TLS provider and the proxy, in its catalogue.
+//!
+//! The `compose` module reduces the mechanisms into one ranked list
+//! of service configurations; under `std`, its orchestrator runs them
+//! in parallel, each command on a runner and a session the application
+//! builds per thread (`DiscoveryComposeRunners`).
+//!
+//! The `cli` feature adds the `pim-discovery` binary, an application
+//! running the orchestrator on a catalogue of its own. One mechanism needs
+//! std without the `std` feature: autoconfig, whose XML parser is a
+//! std crate.
+//!
+//! [io-free]: io_free
 
 #[allow(unused_imports)]
 #[macro_use]
@@ -36,10 +74,15 @@ extern crate std;
 pub mod autoconfig;
 #[cfg(feature = "cli")]
 pub mod cli;
-// NOTE: the compose bricks need at least one discovery mechanism to
-// compose; without a mechanism there is nothing to reduce. The std
-// orchestrator inside (compose::client) is further gated on the
-// stream feature.
+#[cfg(any(
+    feature = "autoconfig",
+    feature = "pacc",
+    feature = "rfc6186",
+    feature = "rfc6764",
+    feature = "rfc8414",
+    feature = "rfc8620"
+))]
+pub mod client;
 #[cfg(any(
     feature = "autoconfig",
     feature = "pacc",

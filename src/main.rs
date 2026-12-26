@@ -10,6 +10,12 @@
 //! live in the library's cli module, this binary only wires them to the
 //! clap parser, the logger and the printer.
 //!
+//! The binary is an io-free application: each command of the compose
+//! orchestrator runs on an `App` of its own catalogue (the library's
+//! cli::host module), io-net-std's and io-env-std's blocking modules. The
+//! `cli` feature enables io-net-std's `rustls-ring` provider; another
+//! provider is enabled on io-net-std beside it.
+//!
 //! A command line clap refuses exits 2, a failure prints the failure
 //! object and exits 1.
 
@@ -17,6 +23,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use io_net_std::tls::{Rustls, RustlsCrypto, Tls, TlsProvider, TlsServer};
 use io_pim_discovery::cli::{
     domain::{CalendarCommand, ContactCommand, EmailCommand, FileCommand},
     misc::{AllCommand, AuthCommand},
@@ -32,12 +39,12 @@ use pimalaya_cli::{
     long_version,
     printer::{Printer, StdoutPrinter},
 };
-use pimalaya_stream::tls::{Rustls, RustlsCrypto, Tls, TlsProvider, TlsServer};
 use simd_cpu::SimdCpu;
 
+/// Installs the detected CPU token first, so that every base64 codec
+/// built afterwards (the PACC digest, io-http) runs it, the portable
+/// baseline when none is; then parses, runs and reports.
 fn main() {
-    // NOTE: every base64 codec built afterwards (the PACC digest, io-http)
-    // runs the installed CPU token, the portable baseline when none is.
     let _ = SimdCpu::install_detected();
 
     let cli = parse::<Cli>();
@@ -129,7 +136,6 @@ impl From<TlsFlags> for Tls {
             provider: flags.tls.map(Into::into),
             rustls: Rustls {
                 crypto: flags.rustls_crypto.map(Into::into),
-                alpn: vec!["http/1.1".into()],
             },
             server: flags.tls_cert.map(|cert| TlsServer { cert }),
             client: None,

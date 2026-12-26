@@ -1,83 +1,164 @@
-//! # Combined RFC 6764 resolve coroutine
+//! # Combined RFC 6764 resolve
 //!
-//! [`DiscoveryDavResolve`] turns a bare domain into a CalDAV/CardDAV context
-//! root by chaining the three RFC 6764 mechanisms:
+//! [`discovery_dav_resolve`] turns a bare domain into a CalDAV/CardDAV
+//! context root by chaining the three RFC 6764 mechanisms:
 //!
 //! 1. SRV lookups (§3), picking the best record for the requested
 //!    service (secure `_caldavs`/`_carddavs` first, plain
 //!    `_caldav`/`_carddav` next) to fix the origin host and port.
 //! 2. A TXT `path` lookup (§4) on that same SRV name: when present,
 //!    its path joined onto the origin is the first candidate. A
-//!    failed lookup counts as no path.
+//!    failed lookup, or a value that is no absolute path (starting
+//!    with one `/`), counts as no path.
 //! 3. A `.well-known` probe (§5) on the origin, following the
 //!    context-path redirect chain.
 //! 4. The origin itself.
 //!
-//! Every candidate is checked by [`DiscoveryDavContext`] and the first
-//! one leading to a DAV server wins; when none does, the resolve fails
-//! with [`DiscoveryDavResolveError::NotFound`]. When the domain
-//! publishes no SRV record the origin is `https://<domain>:443/`.
+//! Every candidate is checked by [`discovery_dav_context_check`] and
+//! the first one leading to a DAV server wins; when none does, the
+//! resolve fails with [`DiscoveryDavResolveError::NotFound`]. When the
+//! domain publishes no SRV record the origin is
+//! `https://<domain>:443/`.
 //!
-//! Composing the DNS steps (over the `tcp://` resolver) and the HTTPS
-//! well-known step in one coroutine works because every yield carries
-//! its endpoint URL: the std client routes each step through the
-//! matching stream in its [`DiscoveryStreamPool`].
+//! The DNS lookups share one connection to the resolver, closed before
+//! the HTTP probes start.
 //!
-//! [`DiscoveryDavContext`]: crate::rfc6764::context::DiscoveryDavContext
-//! [`DiscoveryStreamPool`]: crate::shared::pool::DiscoveryStreamPool
+//! [`discovery_dav_context_check`]: crate::rfc6764::context::discovery_dav_context_check
 
-use core::mem;
+use core::{error::Error, fmt};
 
-use alloc::{
-    format,
-    string::{String, ToString},
-};
+use alloc::{format, string::String};
 
+use io_free::io::Io;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
-use thiserror::Error;
-use url::{Host, Url};
+use url::{Host, ParseError, Url};
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
+    coroutine::DiscoveryIo,
     rfc6186::service::DiscoverySrvService,
     rfc6764::{
-        context::{DiscoveryDavContext, DiscoveryDavContextError},
-        discover::{DiscoveryWebdavSrv, DiscoveryWebdavSrvError},
+        context::{DiscoveryDavContextError, discovery_dav_context_check},
+        discover::{DiscoveryDavSrvLookupError, dav_srv_lookup},
         service::DiscoveryDavService,
-        txt::{DiscoveryWebdavTxt, DiscoveryWebdavTxtError},
-        well_known::{DiscoveryWellKnown, DiscoveryWellKnownError},
+        txt::{DiscoveryDavTxtLookupError, dav_txt_lookup},
+        well_known::{DiscoveryDavWellKnownProbeError, discovery_dav_well_known_probe},
     },
+    shared::dns::DiscoveryDns,
 };
 
-/// Errors emitted by [`DiscoveryDavResolve`].
-#[derive(Debug, Error)]
+/// Errors emitted by [`discovery_dav_resolve`].
+///
+/// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show the
+/// URLs through io-http's [`HttpUrlLog`]. The variants wrapping a step's
+/// error are transparent: they show its message and hand on its source.
 pub enum DiscoveryDavResolveError {
     /// One of the four RFC 6764 §3 SRV lookups failed.
-    #[error(transparent)]
-    Srv(#[from] DiscoveryWebdavSrvError),
+    SrvLookup(DiscoveryDavSrvLookupError),
     /// The RFC 6764 §4 TXT `path` lookup failed.
-    #[error(transparent)]
-    Txt(#[from] DiscoveryWebdavTxtError),
+    TxtLookup(DiscoveryDavTxtLookupError),
     /// The RFC 6764 §5 `.well-known` probe failed.
-    #[error(transparent)]
-    DiscoveryWellKnown(#[from] DiscoveryWellKnownError),
+    WellKnownProbe(DiscoveryDavWellKnownProbeError),
     /// Checking a candidate context root failed.
-    #[error(transparent)]
-    Context(#[from] DiscoveryDavContextError),
+    Context(DiscoveryDavContextError),
     /// The scheme + host + port assembled from SRV records did not
     /// form a valid URL, or the host is not a host name.
-    #[error("RFC 6764 resolve built an invalid origin URL `{0}`: {1}")]
-    InvalidOrigin(String, #[source] url::ParseError),
+    InvalidOrigin(String, ParseError),
     /// Joining the TXT `path` value onto the origin URL failed.
-    #[error("RFC 6764 resolve could not apply TXT path `{0}`: {1}")]
-    InvalidPath(String, #[source] url::ParseError),
+    InvalidPath(String, ParseError),
     /// No candidate context root led to a DAV server.
-    #[error("RFC 6764 resolve found no DAV server on `{0}`")]
     NotFound(Url),
 }
 
-/// The context root found by a [`DiscoveryDavResolve`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+impl fmt::Display for DiscoveryDavResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SrvLookup(err) => fmt::Display::fmt(err, f),
+            Self::TxtLookup(err) => fmt::Display::fmt(err, f),
+            Self::WellKnownProbe(err) => fmt::Display::fmt(err, f),
+            Self::Context(err) => fmt::Display::fmt(err, f),
+            Self::InvalidOrigin(raw, _) => write!(
+                f,
+                "RFC 6764 resolve built an invalid origin URL `{}`",
+                HttpUrlLog(raw)
+            ),
+            Self::InvalidPath(path, _) => {
+                write!(f, "RFC 6764 resolve could not apply TXT path `{path}`")
+            }
+            Self::NotFound(url) => write!(
+                f,
+                "RFC 6764 resolve found no DAV server on `{}`",
+                HttpUrlLog(url.as_str())
+            ),
+        }
+    }
+}
+
+impl Error for DiscoveryDavResolveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::SrvLookup(err) => err.source(),
+            Self::TxtLookup(err) => err.source(),
+            Self::WellKnownProbe(err) => err.source(),
+            Self::Context(err) => err.source(),
+            Self::InvalidOrigin(_, err) | Self::InvalidPath(_, err) => Some(err),
+            Self::NotFound(_) => None,
+        }
+    }
+}
+
+impl From<DiscoveryDavSrvLookupError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavSrvLookupError) -> Self {
+        Self::SrvLookup(err)
+    }
+}
+
+impl From<DiscoveryDavTxtLookupError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavTxtLookupError) -> Self {
+        Self::TxtLookup(err)
+    }
+}
+
+impl From<DiscoveryDavWellKnownProbeError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavWellKnownProbeError) -> Self {
+        Self::WellKnownProbe(err)
+    }
+}
+
+impl From<DiscoveryDavContextError> for DiscoveryDavResolveError {
+    fn from(err: DiscoveryDavContextError) -> Self {
+        Self::Context(err)
+    }
+}
+
+impl fmt::Debug for DiscoveryDavResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SrvLookup(err) => f.debug_tuple("SrvLookup").field(err).finish(),
+            Self::TxtLookup(err) => f.debug_tuple("TxtLookup").field(err).finish(),
+            Self::WellKnownProbe(err) => f.debug_tuple("WellKnownProbe").field(err).finish(),
+            Self::Context(err) => f.debug_tuple("Context").field(err).finish(),
+            Self::InvalidOrigin(raw, err) => f
+                .debug_tuple("InvalidOrigin")
+                .field(&HttpUrlLog(raw))
+                .field(err)
+                .finish(),
+            Self::InvalidPath(path, err) => {
+                f.debug_tuple("InvalidPath").field(path).field(err).finish()
+            }
+            Self::NotFound(url) => f
+                .debug_tuple("NotFound")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+        }
+    }
+}
+
+/// The context root found by [`discovery_dav_resolve`].
+///
+/// Its [`Debug`](fmt::Debug) shows the root through io-http's
+/// [`HttpUrlLog`].
+#[derive(Clone, Eq, PartialEq)]
 pub struct DiscoveryDavResolveOutput {
     /// The DAV context root.
     pub root: Url,
@@ -85,283 +166,163 @@ pub struct DiscoveryDavResolveOutput {
     pub srv: bool,
 }
 
-/// I/O-free `domain -> DAV context root` resolver.
-pub struct DiscoveryDavResolve {
-    service: DiscoveryDavService,
-    domain: String,
-    resolver: Url,
-    secure_only: bool,
-    srv: bool,
-    state: State,
+impl fmt::Debug for DiscoveryDavResolveOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryDavResolveOutput")
+            .field("root", &HttpUrlLog(self.root.as_str()))
+            .field("srv", &self.srv)
+            .finish()
+    }
 }
 
-impl DiscoveryDavResolve {
-    /// Builds a resolver for `service` on `domain`. `resolver` is the
-    /// `tcp://host:port` DNS-over-TCP resolver URL used for the SRV
-    /// and TXT lookups.
-    pub fn new(domain: impl AsRef<str>, service: DiscoveryDavService, resolver: Url) -> Self {
-        let domain = domain.as_ref().trim_matches('.').to_string();
-        let srv = DiscoveryWebdavSrv::new(&domain, resolver.clone());
+/// Resolves `service` on `domain` to its DAV context root, the SRV and
+/// TXT lookups asked of `resolver` (a `tcp://host:port` resolver or an
+/// RFC 8484 one).
+///
+/// With `secure_only`, the plain `_caldav` / `_carddav` record is
+/// ignored, so that no `http://` origin is built: the origin is then
+/// the TLS record's, or `https` on the domain.
+///
+/// An unreachable resolver (mobile networks routinely block outbound
+/// DNS) does not fail the resolve: it proceeds as if no SRV record was
+/// published and probes the domain itself, whose host the HTTP
+/// connection resolves through the system.
+pub async fn discovery_dav_resolve<V: DiscoveryIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+    service: DiscoveryDavService,
+    secure_only: bool,
+) -> Result<DiscoveryDavResolveOutput, DiscoveryDavResolveError> {
+    let domain = domain.trim_matches('.');
+    let mut dns = DiscoveryDns::new(resolver);
+    let located = dav_locate(io, &mut dns, domain, service, secure_only).await;
+    dns.close(io).await;
 
-        Self {
-            service,
-            domain,
-            resolver,
-            secure_only: false,
-            srv: false,
-            state: State::Srv(srv),
-        }
-    }
+    let (origin, srv, path) = located?;
 
-    /// Ignores the plain `_caldav` / `_carddav` record when
-    /// `secure_only` is set, so that no `http://` origin is built: the
-    /// origin is then the TLS record's, or `https` on the domain.
-    pub fn with_secure_only(mut self, secure_only: bool) -> Self {
-        self.secure_only = secure_only;
-        self
-    }
-
-    /// Picks the SRV record fixing the origin, paired with whether it
-    /// is the TLS one: the TLS record first, then the plain one unless
-    /// secure-only.
-    fn record(
-        &self,
-        secure: Option<DiscoverySrvService>,
-        plain: Option<DiscoverySrvService>,
-    ) -> Option<(bool, DiscoverySrvService)> {
-        match (secure, plain) {
-            (Some(secure), _) => Some((true, secure)),
-            (None, Some(plain)) if !self.secure_only => Some((false, plain)),
-            _ => None,
-        }
-    }
-
-    fn origin(
-        &self,
-        record: Option<&(bool, DiscoverySrvService)>,
-    ) -> Result<Url, DiscoveryDavResolveError> {
-        let (scheme, host, port) = match record {
-            Some((true, srv)) => ("https", srv.host.as_str(), srv.port),
-            Some((false, srv)) => ("http", srv.host.as_str(), srv.port),
-            None => ("https", self.domain.as_str(), 443),
+    if let Some(path) = path {
+        let root = match origin.join(&path) {
+            Ok(root) => root,
+            Err(err) => return Err(DiscoveryDavResolveError::InvalidPath(path, err)),
         };
 
-        let raw = format!("{scheme}://{host}:{port}/");
-
-        if let Err(err) = Host::parse(host) {
-            return Err(DiscoveryDavResolveError::InvalidOrigin(raw, err));
+        if root.origin() != origin.origin() {
+            debug!("skip TXT path leaving the origin, probe .well-known");
+        } else if let Some(root) = discovery_dav_context_check(io, &root).await? {
+            return Ok(DiscoveryDavResolveOutput { root, srv });
+        } else {
+            debug!("skip TXT path leading to no DAV server, probe .well-known");
         }
+    }
 
-        Url::parse(&raw).map_err(|err| DiscoveryDavResolveError::InvalidOrigin(raw, err))
+    if let Some(root) = discovery_dav_well_known_probe(io, &origin, service).await? {
+        return Ok(DiscoveryDavResolveOutput { root, srv });
+    }
+
+    match discovery_dav_context_check(io, &origin).await? {
+        Some(root) => Ok(DiscoveryDavResolveOutput { root, srv }),
+        None => Err(DiscoveryDavResolveError::NotFound(origin)),
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryDavResolve {
-    type Yield = DiscoveryYield;
-    type Return = Result<DiscoveryDavResolveOutput, DiscoveryDavResolveError>;
+/// The DNS half of the resolve: the origin, whether an SRV record named
+/// it, and the TXT `path` of that record's name.
+///
+/// RFC 6764 §6 queries the TXT `path` record only for a name that
+/// published an SRV record: with no SRV record there is no service name
+/// to look up.
+async fn dav_locate<V: DiscoveryIo>(
+    io: Io<V>,
+    dns: &mut DiscoveryDns<'_>,
+    domain: &str,
+    service: DiscoveryDavService,
+    secure_only: bool,
+) -> Result<(Url, bool, Option<String>), DiscoveryDavResolveError> {
+    let record = match dav_srv_lookup(io, dns, domain).await {
+        Ok(report) => {
+            let (secure, plain) = match service {
+                DiscoveryDavService::Caldav => (report.caldavs, report.caldav),
+                DiscoveryDavService::Carddav => (report.carddavs, report.carddav),
+            };
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match mem::take(&mut self.state) {
-            State::Srv(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(report)) => {
-                    let (secure, plain) = match self.service {
-                        DiscoveryDavService::Caldav => (report.caldavs, report.caldav),
-                        DiscoveryDavService::Carddav => (report.carddavs, report.carddav),
-                    };
-
-                    let record = self.record(secure, plain);
-                    self.srv = record.is_some();
-
-                    // RFC 6764 §6 only queries the TXT `path` record for
-                    // a name that actually published an SRV record; with
-                    // no SRV record there is no service name to look up.
-                    let txt_qname = record
-                        .as_ref()
-                        .map(|(tls, _)| self.service.srv_qname(*tls, &self.domain));
-
-                    let origin = match self.origin(record.as_ref()) {
-                        Ok(origin) => origin,
-                        Err(err) => return DiscoveryCoroutineState::Complete(Err(err)),
-                    };
-
-                    self.state = match txt_qname {
-                        Some(qname) => {
-                            let txt = DiscoveryWebdavTxt::new(qname, self.resolver.clone());
-                            State::Txt { txt, origin }
-                        }
-                        None => {
-                            let probe = DiscoveryWellKnown::new(origin.clone(), self.service);
-                            State::DiscoveryWellKnown { probe, origin }
-                        }
-                    };
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Srv(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                // NOTE: an unreachable resolver (mobile networks
-                // routinely block outbound DNS) must not kill the
-                // resolve: proceed as if no SRV record was published
-                // and probe `.well-known` on the domain itself, whose
-                // HTTPS socket resolves through the OS.
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    debug!("skip failed SRV lookups, probe .well-known");
-                    trace!("{err:?}");
-
-                    let origin = match self.origin(None) {
-                        Ok(origin) => origin,
-                        Err(err) => return DiscoveryCoroutineState::Complete(Err(err)),
-                    };
-
-                    let probe = DiscoveryWellKnown::new(origin.clone(), self.service);
-                    self.state = State::DiscoveryWellKnown { probe, origin };
-                    self.resume(None)
-                }
-            },
-            State::Txt { mut txt, origin } => match txt.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(Some(path))) => match origin.join(&path) {
-                    Ok(root) => {
-                        let check = DiscoveryDavContext::new(root);
-                        self.state = State::Context {
-                            check,
-                            origin,
-                            candidate: Candidate::TxtPath,
-                        };
-                        self.resume(None)
-                    }
-                    Err(err) => DiscoveryCoroutineState::Complete(Err(
-                        DiscoveryDavResolveError::InvalidPath(path, err),
-                    )),
-                },
-                DiscoveryCoroutineState::Complete(Ok(None)) => {
-                    let probe = DiscoveryWellKnown::new(origin.clone(), self.service);
-                    self.state = State::DiscoveryWellKnown { probe, origin };
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Txt { txt, origin };
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    debug!("skip failed TXT lookup, probe .well-known");
-                    trace!("{err:?}");
-
-                    let probe = DiscoveryWellKnown::new(origin.clone(), self.service);
-                    self.state = State::DiscoveryWellKnown { probe, origin };
-                    self.resume(None)
-                }
-            },
-            State::DiscoveryWellKnown { mut probe, origin } => match probe.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(Some(root))) => {
-                    let srv = self.srv;
-                    DiscoveryCoroutineState::Complete(Ok(DiscoveryDavResolveOutput { root, srv }))
-                }
-                DiscoveryCoroutineState::Complete(Ok(None)) => {
-                    let check = DiscoveryDavContext::new(origin.clone());
-                    self.state = State::Context {
-                        check,
-                        origin,
-                        candidate: Candidate::Origin,
-                    };
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::DiscoveryWellKnown { probe, origin };
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(err.into()))
-                }
-            },
-            State::Context {
-                mut check,
-                origin,
-                candidate,
-            } => match check.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(Some(root))) => {
-                    let srv = self.srv;
-                    DiscoveryCoroutineState::Complete(Ok(DiscoveryDavResolveOutput { root, srv }))
-                }
-                DiscoveryCoroutineState::Complete(Ok(None)) => match candidate {
-                    Candidate::TxtPath => {
-                        debug!("skip TXT path leading to no DAV server, probe .well-known");
-                        let probe = DiscoveryWellKnown::new(origin.clone(), self.service);
-                        self.state = State::DiscoveryWellKnown { probe, origin };
-                        self.resume(None)
-                    }
-                    Candidate::Origin => DiscoveryCoroutineState::Complete(Err(
-                        DiscoveryDavResolveError::NotFound(origin),
-                    )),
-                },
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Context {
-                        check,
-                        origin,
-                        candidate,
-                    };
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(err.into()))
-                }
-            },
-            State::Done => panic!("DiscoveryDavResolve::resume called after completion"),
+            dav_record(secure_only, secure, plain)
         }
+        Err(err) => {
+            debug!("skip failed SRV lookups, probe .well-known");
+            trace!("{err:?}");
+            None
+        }
+    };
+
+    let origin = dav_origin(domain, record.as_ref())?;
+    let srv = record.is_some();
+
+    let Some((tls, _)) = record else {
+        return Ok((origin, srv, None));
+    };
+
+    let qname = service.srv_qname(tls, domain);
+
+    let path = match dav_txt_lookup(io, dns, &qname).await {
+        Ok(path) => path,
+        Err(err) => {
+            debug!("skip failed TXT lookup, probe .well-known");
+            trace!("{err:?}");
+            None
+        }
+    };
+
+    Ok((origin, srv, path))
+}
+
+/// Picks the SRV record fixing the origin, paired with whether it is
+/// the TLS one: the TLS record first, then the plain one unless
+/// `secure_only`.
+fn dav_record(
+    secure_only: bool,
+    secure: Option<DiscoverySrvService>,
+    plain: Option<DiscoverySrvService>,
+) -> Option<(bool, DiscoverySrvService)> {
+    match (secure, plain) {
+        (Some(secure), _) => Some((true, secure)),
+        (None, Some(plain)) if !secure_only => Some((false, plain)),
+        _ => None,
     }
 }
 
-#[derive(Default)]
-enum State {
-    Srv(DiscoveryWebdavSrv),
-    Txt {
-        txt: DiscoveryWebdavTxt,
-        origin: Url,
-    },
-    DiscoveryWellKnown {
-        probe: DiscoveryWellKnown,
-        origin: Url,
-    },
-    Context {
-        check: DiscoveryDavContext,
-        origin: Url,
-        candidate: Candidate,
-    },
-    #[default]
-    Done,
-}
+/// The origin `record` names, or `https` on `domain` without one.
+fn dav_origin(
+    domain: &str,
+    record: Option<&(bool, DiscoverySrvService)>,
+) -> Result<Url, DiscoveryDavResolveError> {
+    let (scheme, host, port) = match record {
+        Some((true, srv)) => ("https", srv.host.as_str(), srv.port),
+        Some((false, srv)) => ("http", srv.host.as_str(), srv.port),
+        None => ("https", domain, 443),
+    };
 
-/// The candidate context root a [`State::Context`] check is on, which
-/// decides what comes next when it leads to no DAV server.
-#[derive(Clone, Copy)]
-enum Candidate {
-    /// The TXT `path` joined onto the origin; `.well-known` is next.
-    TxtPath,
-    /// The origin itself, the last resort.
-    Origin,
+    let raw = format!("{scheme}://{host}:{port}/");
+
+    if let Err(err) = Host::parse(host) {
+        return Err(DiscoveryDavResolveError::InvalidOrigin(raw, err));
+    }
+
+    Url::parse(&raw).map_err(|err| DiscoveryDavResolveError::InvalidOrigin(raw, err))
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::format;
 
     use url::Url;
 
     use crate::{
-        coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
         rfc6186::service::DiscoverySrvService,
-        rfc6764::{
-            resolve::{DiscoveryDavResolve, DiscoveryDavResolveOutput},
-            service::DiscoveryDavService,
-        },
+        rfc6764::resolve::{DiscoveryDavResolveOutput, dav_origin, dav_record},
     };
 
     fn origin(secure_only: bool) -> Url {
-        let resolver = Url::parse("tcp://1.1.1.1:53").unwrap();
-        let resolve =
-            DiscoveryDavResolve::new("example.com", DiscoveryDavService::Caldav, resolver)
-                .with_secure_only(secure_only);
-
         let plain = DiscoverySrvService {
             host: "dav.example.com".into(),
             port: 8080,
@@ -369,8 +330,8 @@ mod tests {
             weight: 1,
         };
 
-        let record = resolve.record(None, Some(plain));
-        resolve.origin(record.as_ref()).unwrap()
+        let record = dav_record(secure_only, None, Some(plain));
+        dav_origin("example.com", record.as_ref()).unwrap()
     }
 
     #[test]
@@ -385,90 +346,18 @@ mod tests {
 
     #[test]
     fn a_domain_that_is_not_a_host_name_builds_no_origin() {
-        let resolver = Url::parse("tcp://1.1.1.1:53").unwrap();
-        let service = DiscoveryDavService::Caldav;
-        let resolve = DiscoveryDavResolve::new("example.org:8443/x?", service, resolver);
-
-        assert!(resolve.origin(None).is_err());
-    }
-
-    /// A DNS-over-TCP answer: one SRV record naming `target` on port
-    /// 443, or no record.
-    fn srv_reply(target: Option<&str>) -> Vec<u8> {
-        let count = u8::from(target.is_some());
-        let mut message = vec![0, 1, 0x81, 0x80, 0, 0, 0, count, 0, 0, 0, 0];
-
-        if let Some(target) = target {
-            let mut rdata = vec![0, 0, 0, 1, 0x01, 0xBB];
-            for label in target.split('.') {
-                rdata.push(label.len() as u8);
-                rdata.extend(label.as_bytes());
-            }
-            rdata.push(0);
-
-            message.extend([0, 0, 33, 0, 1, 0, 0, 0, 60, 0, rdata.len() as u8]);
-            message.extend(rdata);
-        }
-
-        let mut reply = (message.len() as u16).to_be_bytes().to_vec();
-        reply.extend(message);
-        reply
-    }
-
-    /// Resolves CalDAV on `example.com`, answering the four SRV lookups
-    /// with `srv` then every further read with the next of `replies`.
-    fn resolve(srv: [Vec<u8>; 4], replies: &[Vec<u8>]) -> DiscoveryDavResolveOutput {
-        let resolver = Url::parse("tcp://1.1.1.1:53").unwrap();
-        let mut resolve =
-            DiscoveryDavResolve::new("example.com", DiscoveryDavService::Caldav, resolver);
-
-        let mut replies = srv.iter().chain(replies);
-        let mut arg = None;
-
-        loop {
-            match resolve.resume(arg.take()) {
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsWrite { .. }) => {}
-                DiscoveryCoroutineState::Yielded(DiscoveryYield::WantsRead { .. }) => {
-                    let reply = replies.next().expect("a reply for every read");
-                    arg = Some(reply.as_slice());
-                }
-                DiscoveryCoroutineState::Complete(res) => return res.unwrap(),
-            }
-        }
+        assert!(dav_origin("example.org:8443/x?", None).is_err());
     }
 
     #[test]
-    fn the_output_tells_whether_an_srv_record_named_the_origin() {
-        let redirect =
-            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav/\r\nContent-Length: 0\r\n\r\n";
-        let challenge = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"dav\"\r\nContent-Length: 0\r\n\r\n";
-        let http = [redirect.to_vec(), challenge.to_vec()];
+    fn the_debug_of_a_resolve_output_redacts_its_root() {
+        let output = DiscoveryDavResolveOutput {
+            root: Url::parse("https://dav.example.com/dav/?k=s3cr3t").unwrap(),
+            srv: false,
+        };
 
-        let none = || srv_reply(None);
-        let output = resolve([none(), none(), none(), none()], &http);
-        assert_eq!(output.root.as_str(), "https://example.com/dav/");
-        assert!(!output.srv);
-
-        // The `_caldavs` record, then no TXT path.
-        let named = srv_reply(Some("dav.example.net"));
-        let replies = [none(), redirect.to_vec(), challenge.to_vec()];
-        let output = resolve([none(), named, none(), none()], &replies);
-        assert_eq!(output.root.as_str(), "https://dav.example.net/dav/");
-        assert!(output.srv);
-    }
-
-    #[test]
-    fn a_failed_txt_lookup_counts_as_no_path() {
-        let redirect =
-            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav/\r\nContent-Length: 0\r\n\r\n";
-        let challenge = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"dav\"\r\nContent-Length: 0\r\n\r\n";
-
-        // The `_caldavs` record, then a TXT stream closing unanswered.
-        let none = || srv_reply(None);
-        let named = srv_reply(Some("dav.example.net"));
-        let replies = [Vec::new(), redirect.to_vec(), challenge.to_vec()];
-        let output = resolve([none(), named, none(), none()], &replies);
-
-        assert_eq!(output.root.as_str(), "https://dav.example.net/dav/");
+        let shown = format!("{output:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("dav.example.com/dav/"), "{shown}");
     }
 }

@@ -1,175 +1,106 @@
-//! # Combined RFC 6764 SRV discovery coroutine
+//! # Combined RFC 6764 SRV lookup
 //!
-//! [`DiscoveryWebdavSrv`] runs the four RFC 6764 §3 SRV queries
+//! [`discovery_dav_srv_lookup`] runs the four RFC 6764 §3 SRV lookups
 //! (`_caldav._tcp.<domain>`, `_caldavs._tcp.<domain>`,
-//! `_carddav._tcp.<domain>`, `_carddavs._tcp.<domain>`) in series,
-//! picks the best record per service (lowest priority, highest weight
-//! on ties; already sorted by [`DiscoveryDnsSrv`]), and yields a
-//! single [`DiscoveryWebdavSrvReport`] when all four steps have completed.
+//! `_carddav._tcp.<domain>`, `_carddavs._tcp.<domain>`) in series over
+//! one connection to the resolver, picks the best record per service
+//! (lowest priority, highest weight on ties; already sorted by the SRV
+//! lookup), and returns a single [`DiscoveryWebdavSrvReport`].
 //!
-//! A per-service DNS failure (`InvalidQname`, `QueryTooLarge`,
-//! `InvalidResponse`) terminates the whole coroutine with
-//! [`DiscoveryWebdavSrvError`]; empty SRV answers do not, the matching
+//! A per-service DNS failure terminates the whole lookup with
+//! [`DiscoveryDavSrvLookupError`]; empty SRV answers do not, the matching
 //! slot is simply left as `None` in the report.
 
-use core::mem;
+use core::{error::Error, fmt};
 
-use alloc::{
-    format,
-    string::{String, ToString},
-};
+use alloc::format;
 
-use thiserror::Error;
+use io_free::io::Io;
 use url::Url;
 
 use crate::{
-    coroutine::{DiscoveryCoroutine, DiscoveryCoroutineState, DiscoveryYield},
-    rfc6186::service::DiscoverySrvService,
-    rfc6764::{
-        service::DiscoveryWebdavSrvReport,
-        srv::{DiscoveryDnsSrv, DiscoveryDnsSrvError, SrvRecord},
+    coroutine::DiscoveryDnsIo,
+    rfc6186::{
+        discover::into_service,
+        srv::{DiscoveryDnsSrvError, srv_lookup},
     },
+    rfc6764::service::DiscoveryWebdavSrvReport,
+    shared::dns::DiscoveryDns,
 };
 
-/// Errors emitted by [`DiscoveryWebdavSrv`].
-#[derive(Debug, Error)]
-pub enum DiscoveryWebdavSrvError {
+/// Errors emitted by [`discovery_dav_srv_lookup`].
+#[derive(Debug)]
+pub enum DiscoveryDavSrvLookupError {
     /// The `_caldav._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_caldav._tcp` failed: {0}")]
-    Caldav(#[source] DiscoveryDnsSrvError),
+    Caldav(DiscoveryDnsSrvError),
     /// The `_caldavs._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_caldavs._tcp` failed: {0}")]
-    Caldavs(#[source] DiscoveryDnsSrvError),
+    Caldavs(DiscoveryDnsSrvError),
     /// The `_carddav._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_carddav._tcp` failed: {0}")]
-    Carddav(#[source] DiscoveryDnsSrvError),
+    Carddav(DiscoveryDnsSrvError),
     /// The `_carddavs._tcp` SRV lookup failed with a DNS-level error.
-    #[error("DNS SRV lookup for `_carddavs._tcp` failed: {0}")]
-    Carddavs(#[source] DiscoveryDnsSrvError),
+    Carddavs(DiscoveryDnsSrvError),
 }
 
-#[derive(Default)]
-enum State {
-    Caldav(DiscoveryDnsSrv),
-    Caldavs(DiscoveryDnsSrv),
-    Carddav(DiscoveryDnsSrv),
-    Carddavs(DiscoveryDnsSrv),
-    #[default]
-    Done,
+impl fmt::Display for DiscoveryDavSrvLookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let service = match self {
+            Self::Caldav(_) => "_caldav._tcp",
+            Self::Caldavs(_) => "_caldavs._tcp",
+            Self::Carddav(_) => "_carddav._tcp",
+            Self::Carddavs(_) => "_carddavs._tcp",
+        };
+
+        write!(f, "DNS SRV lookup for `{service}` failed")
+    }
 }
 
-/// I/O-free combined coroutine that runs the four RFC 6764 SRV
-/// queries and assembles their best records into a [`DiscoveryWebdavSrvReport`].
-pub struct DiscoveryWebdavSrv {
-    state: State,
-    domain: String,
-    resolver: Url,
-    report: DiscoveryWebdavSrvReport,
-}
-
-impl DiscoveryWebdavSrv {
-    /// Builds the orchestrator. `resolver` must be a `tcp://host:port`
-    /// URL pointing at a DNS-over-TCP resolver; it is yielded back on
-    /// every `WantsRead` / `WantsWrite` so the runtime can route the
-    /// bytes to the correct stream.
-    pub fn new(domain: impl AsRef<str>, resolver: Url) -> Self {
-        let domain = domain.as_ref().trim_matches('.').to_string();
-        let caldav = DiscoveryDnsSrv::new(format!("_caldav._tcp.{domain}"), resolver.clone());
-
-        Self {
-            state: State::Caldav(caldav),
-            domain,
-            resolver,
-            report: DiscoveryWebdavSrvReport::default(),
+impl Error for DiscoveryDavSrvLookupError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Caldav(err) | Self::Caldavs(err) | Self::Carddav(err) | Self::Carddavs(err) => {
+                Some(err)
+            }
         }
     }
 }
 
-impl DiscoveryCoroutine for DiscoveryWebdavSrv {
-    type Yield = DiscoveryYield;
-    type Return = Result<DiscoveryWebdavSrvReport, DiscoveryWebdavSrvError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> DiscoveryCoroutineState<Self::Yield, Self::Return> {
-        match mem::take(&mut self.state) {
-            State::Caldav(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.caldav = records.into_iter().next().map(into_service);
-                    self.state = State::Caldavs(DiscoveryDnsSrv::new(
-                        format!("_caldavs._tcp.{}", self.domain),
-                        self.resolver.clone(),
-                    ));
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Caldav(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryWebdavSrvError::Caldav(err)))
-                }
-            },
-            State::Caldavs(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.caldavs = records.into_iter().next().map(into_service);
-                    self.state = State::Carddav(DiscoveryDnsSrv::new(
-                        format!("_carddav._tcp.{}", self.domain),
-                        self.resolver.clone(),
-                    ));
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Caldavs(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryWebdavSrvError::Caldavs(err)))
-                }
-            },
-            State::Carddav(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.carddav = records.into_iter().next().map(into_service);
-                    self.state = State::Carddavs(DiscoveryDnsSrv::new(
-                        format!("_carddavs._tcp.{}", self.domain),
-                        self.resolver.clone(),
-                    ));
-                    self.resume(None)
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Carddav(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryWebdavSrvError::Carddav(err)))
-                }
-            },
-            State::Carddavs(mut srv) => match srv.resume(arg) {
-                DiscoveryCoroutineState::Complete(Ok(records)) => {
-                    self.report.carddavs = records.into_iter().next().map(into_service);
-                    DiscoveryCoroutineState::Complete(Ok(mem::take(&mut self.report)))
-                }
-                DiscoveryCoroutineState::Yielded(y) => {
-                    self.state = State::Carddavs(srv);
-                    DiscoveryCoroutineState::Yielded(y)
-                }
-                DiscoveryCoroutineState::Complete(Err(err)) => {
-                    DiscoveryCoroutineState::Complete(Err(DiscoveryWebdavSrvError::Carddavs(err)))
-                }
-            },
-            State::Done => panic!("DiscoveryWebdavSrv::resume called after completion"),
-        }
-    }
+/// Runs the four RFC 6764 SRV lookups on `domain` against `resolver`
+/// (a `tcp://host:port` resolver or an RFC 8484 one) and assembles
+/// their best records into a [`DiscoveryWebdavSrvReport`].
+pub async fn discovery_dav_srv_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    resolver: &Url,
+    domain: &str,
+) -> Result<DiscoveryWebdavSrvReport, DiscoveryDavSrvLookupError> {
+    let domain = domain.trim_matches('.');
+    let mut dns = DiscoveryDns::new(resolver);
+    let report = dav_srv_lookup(io, &mut dns, domain).await;
+    dns.close(io).await;
+    report
 }
 
-fn into_service(record: SrvRecord) -> DiscoverySrvService {
-    DiscoverySrvService {
-        host: record
-            .rdata
-            .name
-            .to_string()
-            .trim_end_matches('.')
-            .to_string(),
-        port: record.rdata.port.get(),
-        priority: record.rdata.priority.get(),
-        weight: record.rdata.weight.get(),
-    }
+/// [`discovery_dav_srv_lookup`] over the connection of `dns`.
+pub(crate) async fn dav_srv_lookup<V: DiscoveryDnsIo>(
+    io: Io<V>,
+    dns: &mut DiscoveryDns<'_>,
+    domain: &str,
+) -> Result<DiscoveryWebdavSrvReport, DiscoveryDavSrvLookupError> {
+    let caldav = srv_lookup(io, dns, &format!("_caldav._tcp.{domain}")).await;
+    let caldav = caldav.map_err(DiscoveryDavSrvLookupError::Caldav)?;
+
+    let caldavs = srv_lookup(io, dns, &format!("_caldavs._tcp.{domain}")).await;
+    let caldavs = caldavs.map_err(DiscoveryDavSrvLookupError::Caldavs)?;
+
+    let carddav = srv_lookup(io, dns, &format!("_carddav._tcp.{domain}")).await;
+    let carddav = carddav.map_err(DiscoveryDavSrvLookupError::Carddav)?;
+
+    let carddavs = srv_lookup(io, dns, &format!("_carddavs._tcp.{domain}")).await;
+    let carddavs = carddavs.map_err(DiscoveryDavSrvLookupError::Carddavs)?;
+
+    Ok(DiscoveryWebdavSrvReport {
+        caldav: caldav.into_iter().next().map(into_service),
+        caldavs: caldavs.into_iter().next().map(into_service),
+        carddav: carddav.into_iter().next().map(into_service),
+        carddavs: carddavs.into_iter().next().map(into_service),
+    })
 }

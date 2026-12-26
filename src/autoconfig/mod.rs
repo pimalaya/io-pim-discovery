@@ -1,7 +1,7 @@
+//! # Autoconfig
+//!
 //! Mozilla Thunderbird autoconfiguration discovery.
 
-#[cfg(feature = "std")]
-pub mod client;
 pub mod cname;
 pub mod isp;
 pub mod mailconf;

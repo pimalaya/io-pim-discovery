@@ -1,3 +1,5 @@
+//! # CLI helpers
+//!
 //! Shared CLI helpers: the DNS resolver flag, the per-domain service
 //! sets, and the service-config list output.
 
@@ -9,12 +11,13 @@ use std::{
 
 use anyhow::Result;
 use clap::Args;
+use io_net_std::tls::Tls;
 use pimalaya_cli::{columns::Columns, sanitize};
-use pimalaya_stream::tls::Tls;
 
 use crate::{
+    cli::host::DiscoveryCliRunners,
     compose::{
-        client::DiscoveryComposeClientStd,
+        client::DiscoveryCompose,
         config::{
             DiscoveryAuthMethod, DiscoveryConfigSource, DiscoveryConfigTrust, DiscoveryEndpoint,
             DiscoverySecurity, DiscoveryService, DiscoveryServiceConfig,
@@ -55,6 +58,9 @@ pub const CONTACT: &[DiscoveryService] = &[
 /// Services of the file domain (generic WebDAV file storage).
 pub const FILE: &[DiscoveryService] = &[DiscoveryService::Webdav];
 
+/// The orchestrator the commands run, over the CLI's own catalogue.
+pub type DiscoveryCliCompose = DiscoveryCompose<DiscoveryCliRunners>;
+
 /// Network flags shared by every discovery command: the DNS resolver
 /// and the secure-only mode.
 #[derive(Debug, Args)]
@@ -71,18 +77,22 @@ pub struct ServerArg {
 }
 
 impl ServerArg {
-    /// Builds a compose client resolving DNS through the flag and
-    /// running the HTTPS mechanisms over `tls`.
-    pub fn client(&self, tls: &Tls) -> Result<DiscoveryComposeClientStd> {
-        let dns = resolver_url(&self.server)?;
-        let client = DiscoveryComposeClientStd::new(dns, tls.clone());
+    /// Builds the orchestrator resolving DNS through the flag, each
+    /// command running on an `App` of the CLI's catalogue
+    /// ([`DiscoveryCliRunners`]), its HTTPS connections secured with
+    /// `tls`.
+    pub fn client(&self, tls: &Tls) -> Result<DiscoveryCliCompose> {
+        let resolver = resolver_url(&self.server)?;
+        let runners = DiscoveryCliRunners::new(tls.clone());
+        let client = DiscoveryCompose::new(resolver, runners);
+
         Ok(client.with_secure_only(self.secure_only))
     }
 
     /// Same as [`client`](Self::client), then checks that the resolver
     /// answers for the domain of `input` (an address or a domain), so
     /// a resolver failure is an error rather than an empty list.
-    pub fn checked_client(&self, tls: &Tls, input: &str) -> Result<DiscoveryComposeClientStd> {
+    pub fn checked_client(&self, tls: &Tls, input: &str) -> Result<DiscoveryCliCompose> {
         let client = self.client(tls)?;
         client.check_resolver(input)?;
         Ok(client)
@@ -227,7 +237,7 @@ fn trust_name(trust: DiscoveryConfigTrust) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::{string::ToString, vec};
+    use alloc::{string::ToString, vec};
 
     use crate::{
         cli::common::ConfigsOutput,
